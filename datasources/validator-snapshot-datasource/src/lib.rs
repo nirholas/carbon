@@ -18,8 +18,7 @@ use {
     downloader::download_and_setup_ledger,
     solana_account::ReadableAccount,
     solana_accounts_db::{
-        accounts_db::AccountsDbConfig, is_loadable::IsLoadable,
-        utils::create_all_accounts_run_and_snapshot_dirs,
+        accounts_db::AccountsDbConfig, is_loadable::IsLoadable, utils::create_all_accounts_run_dirs,
     },
     solana_genesis_utils::open_genesis_config,
     solana_pubkey::{Pubkey as SolanaPubkey, Pubkey},
@@ -220,8 +219,8 @@ impl SnapshotState {
             )));
         }
 
-        let (account_run_directories, _snapshot_directories) =
-            create_all_accounts_run_and_snapshot_dirs(&[accounts_directory]).map_err(|err| {
+        let account_run_directories =
+            create_all_accounts_run_dirs(&[accounts_directory]).map_err(|err| {
                 Error::FailedToConsumeDatasource(format!(
                     "Failed to initialize account directory structure: {err}"
                 ))
@@ -256,7 +255,6 @@ impl SnapshotState {
         let debug_keys = None;
         let leader_for_tests = None;
         let limit_load_slot_count_from_snapshot = None;
-        let accounts_db_force_initial_clean = false;
         let verify_index = false;
         let accounts_update_notifier = None;
         let bank = snapshot_bank_utils::bank_from_snapshot_archives(
@@ -269,7 +267,6 @@ impl SnapshotState {
             debug_keys,
             leader_for_tests,
             limit_load_slot_count_from_snapshot,
-            accounts_db_force_initial_clean,
             verify_index,
             accounts_db_settings,
             accounts_update_notifier,

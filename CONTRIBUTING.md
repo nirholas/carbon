@@ -24,7 +24,7 @@ Carbon is an indexing framework for Solana that provides a modular pipeline for 
 
 ### Prerequisites
 
-- **Rust**: 1.98.1 (pinned via [`rust-toolchain.toml`](rust-toolchain.toml)). Published crates target **MSRV 1.98.1** (set in the workspace manifest and [`clippy.toml`](clippy.toml)).
+- **Rust**: 1.100.1 (pinned via [`rust-toolchain.toml`](rust-toolchain.toml)). Published crates target **MSRV 1.100.1** (set in the workspace manifest and [`clippy.toml`](clippy.toml)).
 - **Git**: For version control.
 - **Cargo**: Rust's package manager (included with Rust).
 
@@ -159,7 +159,7 @@ cargo machete
 
 The clippy configuration in `clippy.toml` sets:
 
-- Minimum Rust version: 1.98.1
+- Minimum Rust version: 1.100.1
 - Maximum stack size for large types: 128 bytes
 - Size threshold for large enum variants: 4096 bytes
 

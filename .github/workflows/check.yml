@@ -19,13 +19,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Rust 1.98.1
+      - name: Rust 1.100.1
         uses: actions-rs/toolchain@v1
         with:
-          toolchain: 1.98.1
+          toolchain: 1.100.1
 
       - name: Install `rustfmt`
-        run: rustup component add rustfmt --toolchain 1.98.1
+        run: rustup component add rustfmt --toolchain 1.100.1
 
       - name: cargo fmt --check
         run: cargo fmt --check
@@ -41,13 +41,13 @@ jobs:
         with:
           submodules: true
 
-      - name: Rust 1.98.1
+      - name: Rust 1.100.1
         uses: actions-rs/toolchain@v1
         with:
-          toolchain: 1.98.1
+          toolchain: 1.100.1
 
       - name: Install `clippy`
-        run: rustup component add clippy --toolchain 1.98.1
+        run: rustup component add clippy --toolchain 1.100.1
 
       - name: cargo clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
@@ -59,10 +59,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Rust 1.98.1
+      - name: Rust 1.100.1
         uses: actions-rs/toolchain@v1
         with:
-          toolchain: 1.98.1
+          toolchain: 1.100.1
 
       - name: Verify published dependency resolution
         run: cargo package -p carbon-test-utils --exclude-lockfile
@@ -73,10 +73,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Rust 1.98.1
+      - name: Rust 1.100.1
         uses: actions-rs/toolchain@v1
         with:
-          toolchain: 1.98.1
+          toolchain: 1.100.1
 
       - name: Install cargo-sort
         run: cargo install --locked cargo-sort@2.0.2
@@ -90,10 +90,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Rust 1.98.1
+      - name: Rust 1.100.1
         uses: actions-rs/toolchain@v1
         with:
-          toolchain: 1.98.1
+          toolchain: 1.100.1
 
       - name: Install `cargo-machete`
         run: cargo install --locked cargo-machete@0.7.0
@@ -109,10 +109,10 @@ jobs:
         with:
           submodules: true
 
-      - name: Rust 1.98.1
+      - name: Rust 1.100.1
         uses: actions-rs/toolchain@v1
         with:
-          toolchain: 1.98.1
+          toolchain: 1.100.1
 
       - name: Check test
         run: cargo test --locked --all-targets --all-features

@@ -19,8 +19,8 @@
     "devDependencies": {
         "@types/node": "^24.0.10",
         "prettier": "^3.6.2",
-        "rimraf": "^6.0.1",
-        "turbo": "^2.5.4",
+        "rimraf": "^6.1.4",
+        "turbo": "^2.11.14",
         "typescript": "^5.8.3"
     },
     "packageManager": "pnpm@9.6.0",
@@ -33,7 +33,11 @@
             "@codama/nodes": "1.11.0",
             "@codama/visitors-core": "1.11.0",
             "@codama/renderers-core": "1.4.1",
-            "@codama/errors": "1.11.0"
+            "@codama/errors": "1.11.0",
+            "esbuild@<0.28.1": "0.28.1",
+            "jayson@<5.1.0": "5.1.0",
+            "sucrase>glob": "14.0.6",
+            "toml@<5.0.1": "5.0.1"
         }
     }
 }

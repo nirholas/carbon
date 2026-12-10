@@ -2,15 +2,14 @@ import { input, select, confirm } from '@inquirer/prompts';
 import { existsSync, readFileSync } from 'fs';
 import { resolve } from 'path';
 import { isBase58Like } from './utils';
+import { getValidIdlAddress } from './decoder';
 
 export type ParseOptions = {
     idl?: string;
     outDir?: string;
     standard?: string;
     url?: string;
-    eventHints?: string;
     clean?: boolean;
-    asCrate?: boolean;
     programId?: string;
     postgresMode?: 'generic' | 'typed';
 };
@@ -43,7 +42,6 @@ export async function promptForParse(existingOpts: ParseOptions = {}): Promise<P
 
     let standard: 'anchor' | 'codama' = 'anchor';
     let url: string | undefined = existingOpts.url;
-    let eventHints: string | undefined = existingOpts.eventHints;
     let clean = existingOpts.clean !== undefined ? existingOpts.clean : true;
 
     if (looksLikeProgram) {
@@ -72,13 +70,6 @@ export async function promptForParse(existingOpts: ParseOptions = {}): Promise<P
             })) as 'anchor' | 'codama';
         } else {
             standard = existingOpts.standard as 'anchor' | 'codama';
-        }
-
-        if (standard === 'codama' && !eventHints) {
-            eventHints = await input({
-                message: 'Event hints (comma-separated names of types to parse as CPI Events):',
-                default: '',
-            });
         }
     }
 
@@ -109,19 +100,14 @@ export async function promptForParse(existingOpts: ParseOptions = {}): Promise<P
         try {
             const idlPath = resolve(process.cwd(), idlArg);
             const idlJson = JSON.parse(readFileSync(idlPath, 'utf8'));
-            const idlAddress = idlJson.address || idlJson.metadata?.address;
             const hasValidAddress =
-                idlAddress &&
-                idlAddress.trim() !== '' &&
-                isBase58Like(idlAddress) &&
-                idlAddress.length >= 32 &&
-                idlAddress.length <= 44;
+                getValidIdlAddress(idlJson, standard.toLowerCase() === 'codama' ? 'codama' : 'anchor') !== undefined;
 
             if (!hasValidAddress && !programId) {
                 programId = await input({
-                    message: 'Program ID (IDL missing or invalid address field):',
+                    message: 'Program ID (the IDL has no valid program address):',
                     validate: value => {
-                        if (!value.trim()) return 'Program ID is required when IDL lacks or has invalid address';
+                        if (!value.trim()) return 'Program ID is required when the IDL has no valid program address';
                         if (!isBase58Like(value) || value.length < 32 || value.length > 44) {
                             return 'Invalid Program ID format (must be base58, 32-44 chars)';
                         }
@@ -139,9 +125,7 @@ export async function promptForParse(existingOpts: ParseOptions = {}): Promise<P
         outDir,
         standard,
         url,
-        eventHints: eventHints?.trim() || undefined,
         clean,
-        asCrate: existingOpts.asCrate || false,
         programId,
         postgresMode,
     };
@@ -254,19 +238,15 @@ export async function promptForScaffold(existingOpts: ScaffoldOptions = {}): Pro
         try {
             const idlPath = resolve(process.cwd(), idlArg);
             const idlJson = JSON.parse(readFileSync(idlPath, 'utf8'));
-            const idlAddress = idlJson.address || idlJson.metadata?.address;
             const hasValidAddress =
-                idlAddress &&
-                idlAddress.trim() !== '' &&
-                isBase58Like(idlAddress) &&
-                idlAddress.length >= 32 &&
-                idlAddress.length <= 44;
+                getValidIdlAddress(idlJson, idlStandard?.toLowerCase() === 'codama' ? 'codama' : 'anchor') !==
+                undefined;
 
             if (!hasValidAddress && !programId) {
                 programId = await input({
-                    message: 'Program ID (IDL missing or invalid address field):',
+                    message: 'Program ID (the IDL has no valid program address):',
                     validate: value => {
-                        if (!value.trim()) return 'Program ID is required when IDL lacks or has invalid address';
+                        if (!value.trim()) return 'Program ID is required when the IDL has no valid program address';
                         if (!isBase58Like(value) || value.length < 32 || value.length > 44) {
                             return 'Invalid Program ID format (must be base58, 32-44 chars)';
                         }
@@ -335,12 +315,14 @@ export async function promptForScaffold(existingOpts: ScaffoldOptions = {}): Pro
     }
 
     const withGraphql =
-        existingOpts.withGraphql !== undefined
-            ? existingOpts.withGraphql
-            : await confirm({
-                  message: 'Enable GraphQL API for querying data?',
-                  default: true,
-              });
+        !withPostgres && existingOpts.withGraphql === undefined
+            ? false
+            : existingOpts.withGraphql !== undefined
+              ? existingOpts.withGraphql
+              : await confirm({
+                    message: 'Enable GraphQL API for querying data?',
+                    default: true,
+                });
 
     return {
         name,

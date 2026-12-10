@@ -2,24 +2,87 @@ use {
     async_trait::async_trait,
     carbon_core::{
         datasource::{
-            AccountDeletion, AccountUpdate, Datasource, DatasourceId, TransactionUpdate, Update,
-            UpdateType,
+            AccountUpdate, Datasource, DatasourceId, TransactionUpdate, Update, UpdateType,
         },
         error::CarbonResult,
-        metrics::MetricsCollection,
+        metrics::{Counter, Histogram, MetricsRegistry},
     },
     log::{error, warn},
-    solana_pubkey::Pubkey,
-    std::{collections::HashSet, sync::Arc},
+    std::sync::LazyLock,
     tokio::{
         select,
-        sync::{
-            mpsc::{Receiver, Sender},
-            RwLock,
-        },
+        sync::mpsc::{Receiver, Sender},
     },
     tokio_util::sync::CancellationToken,
 };
+
+static ACCOUNT_PROCESS_TIME_NANOS: LazyLock<Histogram> = LazyLock::new(|| {
+    Histogram::new(
+        "agave_grpc_account_process_time_nanoseconds",
+        "Time to process account in nanoseconds",
+        vec![
+            1_000.0,
+            10_000.0,
+            100_000.0,
+            1_000_000.0,
+            10_000_000.0,
+            100_000_000.0,
+            1_000_000_000.0,
+        ],
+    )
+});
+static ACCOUNT_UPDATES_RECEIVED: Counter = Counter::new(
+    "agave_grpc_account_updates_received_total",
+    "Account updates received from stream message",
+);
+static ACCOUNT_DELETION_PROCESS_TIME_NANOS: LazyLock<Histogram> = LazyLock::new(|| {
+    Histogram::new(
+        "agave_grpc_account_deletion_process_time_nanoseconds",
+        "Time to process account deletions in nanoseconds",
+        vec![
+            1_000.0,
+            10_000.0,
+            100_000.0,
+            1_000_000.0,
+            10_000_000.0,
+            100_000_000.0,
+            1_000_000_000.0,
+        ],
+    )
+});
+static ACCOUNT_DELETIONS_RECEIVED: Counter = Counter::new(
+    "agave_grpc_account_deletions_received_total",
+    "Account deletions received from stream message",
+);
+static TRANSACTION_PROCESS_TIME_NANOS: LazyLock<Histogram> = LazyLock::new(|| {
+    Histogram::new(
+        "agave_grpc_transaction_process_time_nanoseconds",
+        "Time to process transaction in nanoseconds",
+        vec![
+            1_000.0,
+            10_000.0,
+            100_000.0,
+            1_000_000.0,
+            10_000_000.0,
+            100_000_000.0,
+            1_000_000_000.0,
+        ],
+    )
+});
+static TRANSACTION_UPDATES_RECEIVED: Counter = Counter::new(
+    "agave_grpc_transaction_updates_received_total",
+    "Transaction updates received from stream message",
+);
+
+fn register_stream_message_metrics() {
+    let registry = MetricsRegistry::global();
+    registry.register_counter(&ACCOUNT_UPDATES_RECEIVED);
+    registry.register_counter(&ACCOUNT_DELETIONS_RECEIVED);
+    registry.register_counter(&TRANSACTION_UPDATES_RECEIVED);
+    registry.register_histogram(&ACCOUNT_PROCESS_TIME_NANOS);
+    registry.register_histogram(&ACCOUNT_DELETION_PROCESS_TIME_NANOS);
+    registry.register_histogram(&TRANSACTION_PROCESS_TIME_NANOS);
+}
 
 pub enum UnifiedMessage {
     Account(AccountUpdate),
@@ -29,17 +92,12 @@ pub enum UnifiedMessage {
 #[derive(Debug)]
 pub struct StreamMessageClient {
     receiver: std::sync::Mutex<Option<Receiver<UnifiedMessage>>>,
-    account_deletions_tracked: Arc<RwLock<HashSet<Pubkey>>>,
 }
 
 impl StreamMessageClient {
-    pub fn new(
-        account_deletions_tracked: Arc<RwLock<HashSet<Pubkey>>>,
-        receiver: Receiver<UnifiedMessage>,
-    ) -> Self {
+    pub fn new(receiver: Receiver<UnifiedMessage>) -> Self {
         Self {
             receiver: std::sync::Mutex::new(Some(receiver)),
-            account_deletions_tracked,
         }
     }
 }
@@ -51,8 +109,8 @@ impl Datasource for StreamMessageClient {
         id: DatasourceId,
         sender: Sender<(Update, DatasourceId)>,
         cancellation_token: CancellationToken,
-        metrics: Arc<MetricsCollection>,
     ) -> CarbonResult<()> {
+        register_stream_message_metrics();
         let mut receiver_lock = self.receiver.lock().unwrap();
         let Some(receiver) = receiver_lock.take() else {
             error!("StreamMessageClient.consume() called more than once; receiver already taken");
@@ -60,20 +118,10 @@ impl Datasource for StreamMessageClient {
         };
         drop(receiver_lock);
 
-        let account_deletions_tracked = Arc::clone(&self.account_deletions_tracked);
-
         let id = id.clone();
 
         tokio::spawn(async move {
-            handle_message_stream(
-                receiver,
-                cancellation_token,
-                metrics,
-                sender,
-                &account_deletions_tracked,
-                id,
-            )
-            .await;
+            handle_message_stream(receiver, cancellation_token, sender, id).await;
         });
 
         Ok(())
@@ -91,9 +139,7 @@ impl Datasource for StreamMessageClient {
 pub async fn handle_message_stream(
     mut receiver: Receiver<UnifiedMessage>,
     cancellation_token: CancellationToken,
-    metrics: Arc<MetricsCollection>,
     sender: Sender<(Update, DatasourceId)>,
-    account_deletions_tracked: &RwLock<HashSet<Pubkey>>,
     id: DatasourceId,
 ) {
     while !cancellation_token.is_cancelled() {
@@ -109,9 +155,7 @@ pub async fn handle_message_stream(
                             UnifiedMessage::Account(account_info) => {
                                send_subscribe_account_update_info(
                                     account_info,
-                                    &metrics,
                                     &sender,
-                                    account_deletions_tracked,
                                     id.clone()
                                 ).await;
                             }
@@ -119,7 +163,6 @@ pub async fn handle_message_stream(
                             UnifiedMessage::Transaction(transaction_update) => {
                                 send_subscribe_update_transaction_info(
                                     transaction_update,
-                                    &metrics,
                                     &sender,
                                     id.clone()
                                 ).await;
@@ -141,45 +184,17 @@ pub async fn handle_message_stream(
 
 async fn send_subscribe_account_update_info(
     account_update: AccountUpdate,
-    metrics: &MetricsCollection,
     sender: &Sender<(Update, DatasourceId)>,
-    account_deletions_tracked: &RwLock<HashSet<Pubkey>>,
     id: DatasourceId,
 ) {
     let start_time = std::time::Instant::now();
-    let account = &account_update.account;
     let account_pubkey = account_update.pubkey;
+    let update = account_update.into_update();
+    let is_deletion = matches!(&update, Update::AccountDeletion(_));
 
-    if account.lamports == 0
-        && account.data.is_empty()
-        && account.owner == solana_system_interface::program::ID
-    {
-        let accounts = account_deletions_tracked.read().await;
-        if accounts.contains(&account_pubkey) {
-            let account_deletion = AccountDeletion {
-                pubkey: account_pubkey,
-                slot: account_update.slot,
-                transaction_signature: account_update.transaction_signature,
-            };
-            if let Err(e) = sender
-                .send((Update::AccountDeletion(account_deletion), id.clone()))
-                .await
-            {
-                log::error!(
-                    "Failed to send account deletion update for pubkey {:?}, sender capacity {:?} / max_capacity: {:?} : {:?}",
-                    account_pubkey,
-                    sender.capacity(),
-                    sender.max_capacity(),
-                    e
-                );
-            }
-        }
-    } else if let Err(e) = sender
-        .send((Update::Account(account_update), id.clone()))
-        .await
-    {
+    if let Err(e) = sender.send((update, id.clone())).await {
         log::error!(
-            "Failed to send account update for pubkey {:?},  sender capacity {:?} / max_capacity: {:?} : {:?},",
+            "Failed to send account event for pubkey {:?}, sender capacity {:?} / max_capacity: {:?} : {:?},",
             account_pubkey,
             sender.capacity(),
             sender.max_capacity(),
@@ -187,23 +202,17 @@ async fn send_subscribe_account_update_info(
         );
     }
 
-    metrics
-        .record_histogram(
-            "agave_grpc_account_process_time_nanoseconds",
-            start_time.elapsed().as_nanos() as f64,
-        )
-        .await
-        .expect("Failed to record histogram");
-
-    metrics
-        .increment_counter("agave_grpc_account_updates_received", 1)
-        .await
-        .unwrap_or_else(|value| log::error!("Error recording metric: {value}"));
+    if is_deletion {
+        ACCOUNT_DELETION_PROCESS_TIME_NANOS.record(start_time.elapsed().as_nanos() as f64);
+        ACCOUNT_DELETIONS_RECEIVED.inc();
+    } else {
+        ACCOUNT_PROCESS_TIME_NANOS.record(start_time.elapsed().as_nanos() as f64);
+        ACCOUNT_UPDATES_RECEIVED.inc();
+    }
 }
 
 async fn send_subscribe_update_transaction_info(
     transaction_info: Box<TransactionUpdate>,
-    metrics: &MetricsCollection,
     sender: &Sender<(Update, DatasourceId)>,
     id: DatasourceId,
 ) {
@@ -225,16 +234,11 @@ async fn send_subscribe_update_transaction_info(
         return;
     }
 
-    metrics
-        .record_histogram(
-            "agave_grpc_transaction_process_time_nanoseconds",
-            start_time.elapsed().as_nanos() as f64,
-        )
-        .await
-        .expect("Failed to record histogram");
-
-    metrics
-        .increment_counter("agave_grpc_transaction_updates_received", 1)
-        .await
-        .unwrap_or_else(|value| log::error!("Error recording metric: {value}"));
+    TRANSACTION_PROCESS_TIME_NANOS.record(start_time.elapsed().as_nanos() as f64);
+    TRANSACTION_UPDATES_RECEIVED.inc();
 }
+
+// The README's examples, compiled by `cargo test --doc`.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

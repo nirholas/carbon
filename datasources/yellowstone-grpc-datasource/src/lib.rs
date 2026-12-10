@@ -2,40 +2,117 @@ use {
     async_trait::async_trait,
     carbon_core::{
         datasource::{
-            AccountDeletion, AccountUpdate, Datasource, DatasourceDisconnection, DatasourceId,
-            TransactionUpdate, Update, UpdateType,
+            AccountUpdate, Datasource, DatasourceDisconnection, DatasourceId, TransactionUpdate,
+            Update, UpdateType,
         },
         error::CarbonResult,
-        metrics::MetricsCollection,
+        metrics::{Counter, Histogram, MetricsRegistry},
+        transformers::yellowstone::{
+            bank_id_from_proto, create_block_details, create_slot_status_update, create_tx_meta,
+            create_tx_versioned,
+        },
     },
     chrono::{DateTime, Utc},
     futures::{sink::SinkExt, StreamExt},
     solana_account::Account,
     solana_pubkey::Pubkey,
     solana_signature::Signature,
-    std::{
-        collections::{HashMap, HashSet},
-        convert::TryFrom,
-        sync::Arc,
-        time::Duration,
-    },
-    tokio::sync::{mpsc, mpsc::Sender, RwLock},
+    std::{collections::HashMap, convert::TryFrom, sync::LazyLock, time::Duration},
+    tokio::sync::{mpsc, mpsc::Sender},
     tokio_util::sync::CancellationToken,
+    tonic::{codec::CompressionEncoding, transport::ClientTlsConfig},
     yellowstone_grpc_client::{GeyserGrpcBuilder, GeyserGrpcBuilderResult, GeyserGrpcClient},
-    yellowstone_grpc_proto::{
-        convert_from::{create_tx_meta, create_tx_versioned},
-        geyser::{
-            subscribe_update::UpdateOneof, CommitmentLevel, SubscribeRequest,
-            SubscribeRequestFilterAccounts, SubscribeRequestFilterBlocks,
-            SubscribeRequestFilterTransactions, SubscribeRequestPing, SubscribeUpdateAccountInfo,
-            SubscribeUpdateTransactionInfo,
-        },
-        tonic::{codec::CompressionEncoding, transport::ClientTlsConfig},
+    yellowstone_grpc_proto::geyser::{
+        subscribe_update::UpdateOneof, CommitmentLevel, SlotStatus as ProtoSlotStatus,
+        SubscribeRequest, SubscribeRequestFilterAccounts, SubscribeRequestFilterBlocks,
+        SubscribeRequestFilterBlocksMeta, SubscribeRequestFilterSlots,
+        SubscribeRequestFilterTransactions, SubscribeRequestPing, SubscribeUpdateAccountInfo,
+        SubscribeUpdateTransactionInfo,
     },
 };
 
+static ACCOUNT_PROCESS_TIME_NANOS: LazyLock<Histogram> = LazyLock::new(|| {
+    Histogram::new(
+        "yellowstone_grpc_account_process_time_nanoseconds",
+        "Time taken to process account updates in nanoseconds",
+        vec![
+            1_000.0,
+            10_000.0,
+            100_000.0,
+            1_000_000.0,
+            10_000_000.0,
+            100_000_000.0,
+            1_000_000_000.0,
+        ],
+    )
+});
+static ACCOUNT_UPDATES_RECEIVED: Counter = Counter::new(
+    "yellowstone_grpc_account_updates_received_total",
+    "Total account updates received from Yellowstone gRPC",
+);
+static ACCOUNT_DELETION_PROCESS_TIME_NANOS: LazyLock<Histogram> = LazyLock::new(|| {
+    Histogram::new(
+        "yellowstone_grpc_account_deletion_process_time_nanoseconds",
+        "Time taken to process account deletions in nanoseconds",
+        vec![
+            1_000.0,
+            10_000.0,
+            100_000.0,
+            1_000_000.0,
+            10_000_000.0,
+            100_000_000.0,
+            1_000_000_000.0,
+        ],
+    )
+});
+static ACCOUNT_DELETIONS_RECEIVED: Counter = Counter::new(
+    "yellowstone_grpc_account_deletions_received_total",
+    "Total account deletions received from Yellowstone gRPC",
+);
+static TRANSACTION_PROCESS_TIME_NANOS: LazyLock<Histogram> = LazyLock::new(|| {
+    Histogram::new(
+        "yellowstone_grpc_transaction_process_time_nanoseconds",
+        "Time taken to process transaction updates in nanoseconds",
+        vec![
+            1_000.0,
+            10_000.0,
+            100_000.0,
+            1_000_000.0,
+            10_000_000.0,
+            100_000_000.0,
+            1_000_000_000.0,
+        ],
+    )
+});
+static TRANSACTION_UPDATES_RECEIVED: Counter = Counter::new(
+    "yellowstone_grpc_transaction_updates_received_total",
+    "Total transaction updates received from Yellowstone gRPC",
+);
+
+fn register_yellowstone_metrics() {
+    let registry = MetricsRegistry::global();
+    registry.register_counter(&ACCOUNT_UPDATES_RECEIVED);
+    registry.register_counter(&ACCOUNT_DELETIONS_RECEIVED);
+    registry.register_counter(&TRANSACTION_UPDATES_RECEIVED);
+    registry.register_histogram(&ACCOUNT_PROCESS_TIME_NANOS);
+    registry.register_histogram(&ACCOUNT_DELETION_PROCESS_TIME_NANOS);
+    registry.register_histogram(&TRANSACTION_PROCESS_TIME_NANOS);
+}
+
 /// Default timeout for detecting stale connections (30 seconds)
 pub const DEFAULT_STREAM_TIMEOUT_SECS: u64 = 30;
+
+/// Initial delay before resubscribing after a failed subscription or stream
+const RECONNECT_INITIAL_DELAY_MS: u64 = 100;
+
+/// Upper bound on the retry delay
+const RECONNECT_MAX_DELAY_MS: u64 = 3_000;
+
+/// Filter name for the opt-in slot subscription.
+const SLOT_STATUS_FILTER: &str = "carbon-slot-status";
+
+/// Filter name for the opt-in block-meta subscription.
+const BLOCK_META_FILTER: &str = "carbon-block-meta";
 
 #[derive(Debug)]
 pub struct YellowstoneGrpcGeyserClient {
@@ -45,8 +122,12 @@ pub struct YellowstoneGrpcGeyserClient {
     pub account_filters: HashMap<String, SubscribeRequestFilterAccounts>,
     pub transaction_filters: HashMap<String, SubscribeRequestFilterTransactions>,
     pub block_filters: BlockFilters,
-    pub account_deletions_tracked: Arc<RwLock<HashSet<Pubkey>>>,
     pub geyser_config: YellowstoneGrpcClientConfig,
+    /// Receives a `DatasourceDisconnection` on every reconnect. With the
+    /// default config, its slot bounds come only from account, transaction
+    /// and block updates, so on a quiet subscription they can sit well past
+    /// the real outage. `YellowstoneGrpcClientConfig::with_slot_status()` and
+    /// `with_block_meta()` tighten both bounds.
     pub disconnect_notifier: Option<mpsc::Sender<DatasourceDisconnection>>,
     /// Timeout for detecting hung/stale connections. Default: 30 seconds.
     pub stream_timeout: Duration,
@@ -60,6 +141,17 @@ pub struct YellowstoneGrpcClientConfig {
     pub max_decoding_message_size: Option<usize>,
     pub tls_config: Option<ClientTlsConfig>,
     pub tcp_nodelay: Option<bool>,
+    /// Subscribe to slot status, which is what names the bank that won a slot.
+    /// Only useful at `processed`, where competing banks are delivered. Off by
+    /// default: it costs roughly 17 messages a second whether or not anything
+    /// consumes them. Also tightens the `disconnect_notifier` window: slot
+    /// status updates move the reconnect cursor independently of account,
+    /// transaction and block activity.
+    pub slot_status: bool,
+    /// Subscribe to block meta, which carries a bank's blockhash and its
+    /// transaction and entry counts. Off by default. Also tightens the
+    /// `disconnect_notifier` window, the same way `slot_status` does.
+    pub block_meta: bool,
 }
 
 impl Default for YellowstoneGrpcClientConfig {
@@ -71,6 +163,8 @@ impl Default for YellowstoneGrpcClientConfig {
             max_decoding_message_size: None,
             tls_config: None,
             tcp_nodelay: None,
+            slot_status: false,
+            block_meta: false,
         }
     }
 }
@@ -92,7 +186,6 @@ impl YellowstoneGrpcGeyserClient {
         account_filters: HashMap<String, SubscribeRequestFilterAccounts>,
         transaction_filters: HashMap<String, SubscribeRequestFilterTransactions>,
         block_filters: BlockFilters,
-        account_deletions_tracked: Arc<RwLock<HashSet<Pubkey>>>,
         geyser_config: YellowstoneGrpcClientConfig,
         disconnect_notifier: Option<mpsc::Sender<DatasourceDisconnection>>,
         stream_timeout: Option<Duration>,
@@ -104,7 +197,6 @@ impl YellowstoneGrpcGeyserClient {
             account_filters,
             transaction_filters,
             block_filters,
-            account_deletions_tracked,
             geyser_config,
             disconnect_notifier,
             stream_timeout: stream_timeout
@@ -129,7 +221,27 @@ impl YellowstoneGrpcClientConfig {
             max_decoding_message_size,
             tls_config,
             tcp_nodelay,
+            slot_status: false,
+            block_meta: false,
         }
+    }
+
+    /// Subscribe to slot status, which names the bank that won a slot. Needed
+    /// only at `processed`, where competing banks are delivered. Also
+    /// tightens the `disconnect_notifier` window: without it, the reconnect
+    /// cursor only moves on account, transaction and block updates, which on
+    /// a quiet subscription can sit well past the real outage.
+    pub const fn with_slot_status(mut self) -> Self {
+        self.slot_status = true;
+        self
+    }
+
+    /// Subscribe to block meta, which carries a bank's blockhash and its
+    /// transaction and entry counts. Also tightens the `disconnect_notifier`
+    /// window, the same way `with_slot_status()` does.
+    pub const fn with_block_meta(mut self) -> Self {
+        self.block_meta = true;
+        self
     }
 
     pub fn geyser_config_builder(
@@ -139,6 +251,7 @@ impl YellowstoneGrpcClientConfig {
         builder = builder.connect_timeout(self.connect_timeout.unwrap_or(Duration::from_secs(15)));
 
         builder = builder.timeout(self.timeout.unwrap_or(Duration::from_secs(15)));
+        builder = builder.http2_keep_alive_interval(Duration::from_secs(10));
         let tls = self
             .tls_config
             .clone()
@@ -168,14 +281,22 @@ impl Datasource for YellowstoneGrpcGeyserClient {
         id: DatasourceId,
         sender: Sender<(Update, DatasourceId)>,
         cancellation_token: CancellationToken,
-        metrics: Arc<MetricsCollection>,
     ) -> CarbonResult<()> {
+        register_yellowstone_metrics();
         let endpoint = self.endpoint.clone();
         let x_token = self.x_token.clone();
         let commitment = self.commitment;
+        // Slot updates arrive at every commitment level; only the stream's own
+        // level may move the reconnect cursor, or lagging statuses drag it back.
+        let stream_slot_status = match commitment.unwrap_or(CommitmentLevel::Processed) {
+            CommitmentLevel::Processed => ProtoSlotStatus::SlotProcessed,
+            CommitmentLevel::Confirmed => ProtoSlotStatus::SlotConfirmed,
+            CommitmentLevel::Finalized => ProtoSlotStatus::SlotFinalized,
+        } as i32;
+        let slot_status_enabled = self.geyser_config.slot_status;
+        let block_meta_enabled = self.geyser_config.block_meta;
         let account_filters = self.account_filters.clone();
         let transaction_filters = self.transaction_filters.clone();
-        let account_deletions_tracked = self.account_deletions_tracked.clone();
         let BlockFilters {
             filters,
             failed_transactions: block_failed_transactions,
@@ -187,12 +308,20 @@ impl Datasource for YellowstoneGrpcGeyserClient {
             .x_token(x_token)
             .map_err(|err| carbon_core::error::Error::FailedToConsumeDatasource(err.to_string()))?;
 
+        if builder.endpoint.uri().scheme().is_none() {
+            return Err(carbon_core::error::Error::FailedToConsumeDatasource(
+                format!(
+                    "endpoint {} has no scheme, expected https:// or http://",
+                    builder.endpoint.uri()
+                ),
+            ));
+        }
+
         let mut geyser_client = self
             .geyser_config
             .geyser_config_builder(builder)
             .map_err(|err| carbon_core::error::Error::FailedToConsumeDatasource(err.to_string()))?
-            .connect()
-            .await
+            .connect_lazy()
             .map_err(|err| carbon_core::error::Error::FailedToConsumeDatasource(err.to_string()))?;
 
         let disconnect_tx_clone = self.disconnect_notifier.clone();
@@ -200,13 +329,33 @@ impl Datasource for YellowstoneGrpcGeyserClient {
 
         tokio::spawn(async move {
             let subscribe_request = SubscribeRequest {
-                slots: HashMap::new(),
+                slots: if slot_status_enabled {
+                    HashMap::from([(
+                        SLOT_STATUS_FILTER.to_owned(),
+                        SubscribeRequestFilterSlots {
+                            // Every status, not just the stream's own commitment level.
+                            filter_by_commitment: Some(false),
+                            // Adds CreatedBank and Dead.
+                            interslot_updates: Some(true),
+                        },
+                    )])
+                } else {
+                    HashMap::new()
+                },
                 accounts: account_filters,
                 transactions: transaction_filters,
                 transactions_status: HashMap::new(),
                 entry: HashMap::new(),
                 blocks: filters,
-                blocks_meta: HashMap::new(),
+                blocks_meta: if block_meta_enabled {
+                    HashMap::from([(
+                        BLOCK_META_FILTER.to_owned(),
+                        SubscribeRequestFilterBlocksMeta {},
+                    )])
+                } else {
+                    HashMap::new()
+                },
+                block_footer: HashMap::new(),
                 commitment: commitment.map(|x| x as i32),
                 accounts_data_slice: vec![],
                 ping: None,
@@ -218,6 +367,7 @@ impl Datasource for YellowstoneGrpcGeyserClient {
             let mut last_disconnect_time: Option<DateTime<Utc>> = None;
             let mut last_slot_before_disconnect: Option<u64> = None;
             let mut last_processed_slot: u64 = 0;
+            let mut reconnect_delay = Duration::from_millis(RECONNECT_INITIAL_DELAY_MS);
 
             loop {
                 tokio::select! {
@@ -264,18 +414,27 @@ impl Datasource for YellowstoneGrpcGeyserClient {
 
                                     match message {
                                         Ok(msg) => {
+                                            if !matches!(msg.update_oneof, Some(UpdateOneof::Ping(_) | UpdateOneof::Pong(_))) {
+                                                reconnect_delay = Duration::from_millis(RECONNECT_INITIAL_DELAY_MS);
+                                            }
                                             if first_message_after_reconnect {
-                                                first_message_after_reconnect = false;
-
                                                 let current_slot = match &msg.update_oneof {
                                                     Some(UpdateOneof::Account(ref update)) => Some(update.slot),
                                                     Some(UpdateOneof::Transaction(ref update)) => Some(update.slot),
                                                     Some(UpdateOneof::Block(ref update)) => Some(update.slot),
+                                                    Some(UpdateOneof::BlockMeta(ref update)) => Some(update.slot),
+                                                    Some(UpdateOneof::Slot(ref update))
+                                                        if update.status == stream_slot_status =>
+                                                    {
+                                                        Some(update.slot)
+                                                    }
                                                     _ => None,
                                                 };
 
                                                 if let Some(slot) = current_slot {
-                                                    if let (Some(disconnect_time), Some(last_slot)) =
+                                                    first_message_after_reconnect = false;
+
+                                                    if let (Some(disconnect_time), Some(last_slot @ 1..)) =
                                                         (last_disconnect_time.take(), last_slot_before_disconnect.take())
                                                     {
                                                         let missed = slot.saturating_sub(last_slot);
@@ -289,7 +448,11 @@ impl Datasource for YellowstoneGrpcGeyserClient {
                                                         };
 
                                                         if let Some(tx) = &disconnect_tx_clone {
-                                                            let _ = tx.try_send(disconnection);
+                                                            if let Err(e) = tx.try_send(disconnection) {
+                                                                log::error!(
+                                                                    "Failed to send disconnection event: {e:?}"
+                                                                );
+                                                            }
                                                         }
 
                                                         log::info!("Reconnected. Slots: {last_slot} -> {slot} (missed: {missed})");
@@ -302,18 +465,25 @@ impl Datasource for YellowstoneGrpcGeyserClient {
                                                 last_processed_slot = account_update.slot;
                                                 send_subscribe_account_update_info(
                                                     account_update.account,
-                                                    &metrics,
                                                     &sender,
                                                     id_for_loop.clone(),
                                                     account_update.slot,
-                                                    &account_deletions_tracked,
+                                                    account_update.bank_id,
                                                 )
                                                 .await
                                             }
 
                                             Some(UpdateOneof::Transaction(transaction_update)) => {
                                                 last_processed_slot = transaction_update.slot;
-                                                send_subscribe_update_transaction_info(transaction_update.transaction, &metrics, &sender, id_for_loop.clone(), transaction_update.slot, None).await
+                                                send_subscribe_update_transaction_info(
+                                                    transaction_update.transaction,
+                                                    &sender,
+                                                    id_for_loop.clone(),
+                                                    transaction_update.slot,
+                                                    None,
+                                                    bank_id_from_proto(transaction_update.bank_id),
+                                                )
+                                                .await
                                             }
                                             Some(UpdateOneof::Block(block_update)) => {
                                                 last_processed_slot = block_update.slot;
@@ -321,34 +491,74 @@ impl Datasource for YellowstoneGrpcGeyserClient {
 
                                                 for transaction_update in block_update.transactions {
                                                     if retain_block_failed_transactions || transaction_update.meta.as_ref().map(|meta| meta.err.is_none()).unwrap_or(false) {
-                                                        send_subscribe_update_transaction_info(Some(transaction_update), &metrics, &sender, id_for_loop.clone(), block_update.slot, block_time).await
+                                                        send_subscribe_update_transaction_info(Some(transaction_update), &sender, id_for_loop.clone(), block_update.slot, block_time, bank_id_from_proto(block_update.bank_id)).await
                                                     }
                                                 }
 
                                                 for account_info in block_update.accounts {
                                                     send_subscribe_account_update_info(
                                                         Some(account_info),
-                                                        &metrics,
                                                         &sender,
                                                         id_for_loop.clone(),
                                                         block_update.slot,
-                                                        &account_deletions_tracked,
+                                                        bank_id_from_proto(block_update.bank_id),
                                                     )
                                                     .await;
                                                 }
                                             }
 
+                                            Some(UpdateOneof::BlockMeta(block_meta)) => {
+                                                let slot = block_meta.slot;
+                                                last_processed_slot = slot;
+                                                match create_block_details(block_meta) {
+                                                    Ok(block_details) => {
+                                                        let update =
+                                                            Update::BlockDetails(block_details);
+                                                        if let Err(e) = sender
+                                                            .send((update, id_for_loop.clone()))
+                                                            .await
+                                                        {
+                                                            log::error!(
+                                                                "Failed to send block details for slot {slot}: {e:?}"
+                                                            );
+                                                        }
+                                                    }
+                                                    Err(e) => log::error!(
+                                                        "Failed to convert block meta for slot {slot}: {e:?}"
+                                                    ),
+                                                }
+                                            }
+                                            Some(UpdateOneof::Slot(slot_update)) => {
+                                                let slot = slot_update.slot;
+                                                if slot_update.status == stream_slot_status {
+                                                    last_processed_slot = slot;
+                                                }
+                                                if let Some(slot_status) =
+                                                    create_slot_status_update(slot_update)
+                                                {
+                                                    let update = Update::SlotStatus(slot_status);
+                                                    if let Err(e) = sender
+                                                        .send((update, id_for_loop.clone()))
+                                                        .await
+                                                    {
+                                                        log::error!(
+                                                            "Failed to send slot status for slot {slot}: {e:?}"
+                                                        );
+                                                    }
+                                                }
+                                            }
                                             Some(UpdateOneof::Ping(_)) => {
+                                                // The server answers a ping without touching the filters; the full
+                                                // request keeps the sink's remembered subscription complete.
                                                 match subscribe_tx
                                                     .send(SubscribeRequest {
                                                         ping: Some(SubscribeRequestPing { id: 1 }),
-                                                        ..Default::default()
+                                                        ..subscribe_request.clone()
                                                     })
                                                     .await {
                                                         Ok(()) => (),
                                                         Err(error) => {
                                                             log::error!("Failed to send ping error: {error:?}");
-                                                            break;
                                                         },
                                                     }
                                             }
@@ -377,9 +587,19 @@ impl Datasource for YellowstoneGrpcGeyserClient {
                                     last_disconnect_time = Some(Utc::now());
                                     last_slot_before_disconnect = Some(last_processed_slot);
                                 }
-
                             }
                         }
+
+                        tokio::select! {
+                            _ = cancellation_token.cancelled() => {
+                                log::info!("Cancelling Yellowstone gRPC subscription.");
+                                break;
+                            }
+                            _ = tokio::time::sleep(reconnect_delay) => {}
+                        }
+
+                        reconnect_delay = (reconnect_delay * 2)
+                            .min(Duration::from_millis(RECONNECT_MAX_DELAY_MS));
                     }
                 }
             }
@@ -389,21 +609,27 @@ impl Datasource for YellowstoneGrpcGeyserClient {
     }
 
     fn update_types(&self) -> Vec<UpdateType> {
-        vec![
+        let mut types = vec![
             UpdateType::AccountUpdate,
             UpdateType::Transaction,
             UpdateType::AccountDeletion,
-        ]
+        ];
+        if self.geyser_config.slot_status {
+            types.push(UpdateType::SlotStatus);
+        }
+        if self.geyser_config.block_meta {
+            types.push(UpdateType::BlockDetails);
+        }
+        types
     }
 }
 
 async fn send_subscribe_account_update_info(
     account_update_info: Option<SubscribeUpdateAccountInfo>,
-    metrics: &MetricsCollection,
     sender: &Sender<(Update, DatasourceId)>,
     id: DatasourceId,
     slot: u64,
-    account_deletions_tracked: &RwLock<HashSet<Pubkey>>,
+    bank_id: Option<u64>,
 ) {
     let start_time = std::time::Instant::now();
 
@@ -424,54 +650,31 @@ async fn send_subscribe_account_update_info(
             rent_epoch: account_info.rent_epoch,
         };
 
-        if account.lamports == 0
-            && account.data.is_empty()
-            && account_owner_pubkey == solana_system_interface::program::ID
-        {
-            let accounts = account_deletions_tracked.read().await;
-            if accounts.contains(&account_pubkey) {
-                let account_deletion = AccountDeletion {
-                    pubkey: account_pubkey,
-                    slot,
-                    transaction_signature: account_info
-                        .txn_signature
-                        .and_then(|sig| Signature::try_from(sig).ok()),
-                };
-                if let Err(e) = sender.try_send((Update::AccountDeletion(account_deletion), id)) {
-                    log::error!(
-                        "Failed to send account deletion update for pubkey {account_pubkey:?} at slot {slot}: {e:?}"
-                    );
-                }
-            }
-        } else {
-            let update = Update::Account(AccountUpdate {
-                pubkey: account_pubkey,
-                account,
-                slot,
-                transaction_signature: account_info
-                    .txn_signature
-                    .and_then(|sig| Signature::try_from(sig).ok()),
-            });
+        let update = AccountUpdate {
+            pubkey: account_pubkey,
+            account,
+            slot,
+            transaction_signature: account_info
+                .txn_signature
+                .and_then(|sig| Signature::try_from(sig).ok()),
+            bank_id,
+        }
+        .into_update();
+        let is_deletion = matches!(&update, Update::AccountDeletion(_));
 
-            if let Err(e) = sender.try_send((update, id)) {
-                log::error!(
-                    "Failed to send account update for pubkey {account_pubkey:?} at slot {slot}: {e:?}"
-                );
-            }
+        if let Err(e) = sender.send((update, id)).await {
+            log::error!(
+                "Failed to send account event for pubkey {account_pubkey:?} at slot {slot}: {e:?}"
+            );
         }
 
-        metrics
-            .record_histogram(
-                "yellowstone_grpc_account_process_time_nanoseconds",
-                start_time.elapsed().as_nanos() as f64,
-            )
-            .await
-            .expect("Failed to record histogram");
-
-        metrics
-            .increment_counter("yellowstone_grpc_account_updates_received", 1)
-            .await
-            .unwrap_or_else(|value| log::error!("Error recording metric: {value}"));
+        if is_deletion {
+            ACCOUNT_DELETION_PROCESS_TIME_NANOS.record(start_time.elapsed().as_nanos() as f64);
+            ACCOUNT_DELETIONS_RECEIVED.inc();
+        } else {
+            ACCOUNT_PROCESS_TIME_NANOS.record(start_time.elapsed().as_nanos() as f64);
+            ACCOUNT_UPDATES_RECEIVED.inc();
+        }
     } else {
         log::error!("No account info in UpdateOneof::Account at slot {slot}");
     }
@@ -479,11 +682,11 @@ async fn send_subscribe_account_update_info(
 
 async fn send_subscribe_update_transaction_info(
     transaction_info: Option<SubscribeUpdateTransactionInfo>,
-    metrics: &MetricsCollection,
     sender: &Sender<(Update, DatasourceId)>,
     id: DatasourceId,
     slot: u64,
     block_time: Option<i64>,
+    bank_id: Option<u64>,
 ) {
     let start_time = std::time::Instant::now();
 
@@ -516,26 +719,17 @@ async fn send_subscribe_update_transaction_info(
             index: Some(transaction_info.index),
             block_time,
             block_hash: None,
+            bank_id,
         }));
-        if let Err(e) = sender.try_send((update, id)) {
+        if let Err(e) = sender.send((update, id)).await {
             log::error!(
                 "Failed to send transaction update with signature {signature:?} at slot {slot}: {e:?}"
             );
             return;
         }
 
-        metrics
-            .record_histogram(
-                "yellowstone_grpc_transaction_process_time_nanoseconds",
-                start_time.elapsed().as_nanos() as f64,
-            )
-            .await
-            .expect("Failed to record histogram");
-
-        metrics
-            .increment_counter("yellowstone_grpc_transaction_updates_received", 1)
-            .await
-            .unwrap_or_else(|value| log::error!("Error recording metric: {value}"));
+        TRANSACTION_PROCESS_TIME_NANOS.record(start_time.elapsed().as_nanos() as f64);
+        TRANSACTION_UPDATES_RECEIVED.inc();
     } else {
         log::error!("No transaction info in `UpdateOneof::Transaction` at slot {slot}");
     }

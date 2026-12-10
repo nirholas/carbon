@@ -1,0 +1,21 @@
+[package]
+name = "carbon-simple-dex-decoder-v2"
+version = "3.0.0"
+rust-version = { workspace = true }
+edition = { workspace = true }
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[dependencies]
+carbon-core = { workspace = true, features = ["macros"] }
+borsh = { workspace = true, features = ["derive"] }
+solana-pubkey = { workspace = true, features = ["borsh"] }
+solana-account = { workspace = true }
+solana-instruction = { workspace = true }
+serde = { workspace = true, features = ["derive"], optional = true }

@@ -3,7 +3,7 @@ name: Cargo Check
 on:
   push:
     branches:
-      - master
+      - main
       - ci
   pull_request:
 
@@ -19,13 +19,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Stable Rust
+      - name: Rust 1.98.1
         uses: actions-rs/toolchain@v1
         with:
-          toolchain: stable
+          toolchain: 1.98.1
 
       - name: Install `rustfmt`
-        run: rustup component add  rustfmt --toolchain 1.88.0
+        run: rustup component add rustfmt --toolchain 1.98.1
 
       - name: cargo fmt --check
         run: cargo fmt --check
@@ -41,19 +41,31 @@ jobs:
         with:
           submodules: true
 
-      - name: Stable Rust
+      - name: Rust 1.98.1
         uses: actions-rs/toolchain@v1
         with:
-          toolchain: stable
+          toolchain: 1.98.1
 
       - name: Install `clippy`
-        run: rustup component add  clippy --toolchain 1.88.0
-
-      - name: Install LLVM/Clang
-        run: sudo apt-get update && sudo apt-get install -y libclang-dev
+        run: rustup component add clippy --toolchain 1.98.1
 
       - name: cargo clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+  standalone_resolution:
+    runs-on: ubuntu-latest
+    name: standalone resolution
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Rust 1.98.1
+        uses: actions-rs/toolchain@v1
+        with:
+          toolchain: 1.98.1
+
+      - name: Verify published dependency resolution
+        run: cargo package -p carbon-test-utils --exclude-lockfile
 
   cargo_sort:
     runs-on: ubuntu-latest
@@ -61,13 +73,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Stable Rust
+      - name: Rust 1.98.1
         uses: actions-rs/toolchain@v1
         with:
-          toolchain: stable
+          toolchain: 1.98.1
 
       - name: Install cargo-sort
-        run: cargo install --locked cargo-sort
+        run: cargo install --locked cargo-sort@2.0.2
 
       - name: Check `Cargo.toml` sort
         run: cargo sort -c -g
@@ -78,10 +90,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Stable Rust
+      - name: Rust 1.98.1
         uses: actions-rs/toolchain@v1
         with:
-          toolchain: stable
+          toolchain: 1.98.1
 
       - name: Install `cargo-machete`
         run: cargo install --locked cargo-machete@0.7.0
@@ -97,13 +109,10 @@ jobs:
         with:
           submodules: true
 
-      - name: Stable Rust
+      - name: Rust 1.98.1
         uses: actions-rs/toolchain@v1
         with:
-          toolchain: stable
-
-      - name: Install LLVM/Clang
-        run: sudo apt-get update && sudo apt-get install -y libclang-dev
+          toolchain: 1.98.1
 
       - name: Check test
-        run: cargo test --all-targets --all-features
+        run: cargo test --locked --all-targets --all-features

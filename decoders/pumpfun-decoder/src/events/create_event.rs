@@ -18,6 +18,12 @@ pub struct CreateEventEvent {
     pub token_total_supply: u64,
     pub token_program: Pubkey,
     pub is_mayhem_mode: bool,
+    pub is_cashback_enabled: bool,
+    pub quote_mint: Pubkey,
+    pub virtual_quote_reserves: u64,
+    pub creator_fee_bps: u64,
+    pub is_holder_reward: bool,
+    pub depth: u8,
 }
 
 impl CreateEventEvent {

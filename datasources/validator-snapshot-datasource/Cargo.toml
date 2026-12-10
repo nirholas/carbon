@@ -2,11 +2,13 @@
 name = "carbon-validator-snapshot-datasource"
 description = "Carbon Validator Snapshot Datasource - Index accounts from Solana validator snapshots"
 license = { workspace = true }
-version = "0.12.0"
+version = "3.0.0"
+rust-version = { workspace = true }
 edition = { workspace = true }
 readme = "README.md"
 repository = { workspace = true }
-keywords = ["solana", "indexer", "snapshot", "datasource", "backfill", "account"]
+homepage = "https://carbon.sevenlabs.org/datasources/validator-snapshot"
+keywords = ["solana", "indexer", "snapshot", "datasource", "account"]
 categories = ["encoding"]
 
 [lib]
@@ -14,18 +16,26 @@ crate-type = ["rlib"]
 
 [dependencies]
 solana-account = { workspace = true }
-solana-accounts-db =  { workspace = true }
+solana-accounts-db = { workspace = true }
 solana-genesis-utils = { workspace = true }
-solana-ledger = { workspace = true }
 solana-pubkey = { workspace = true }
-solana-runtime =  { workspace = true }
+solana-runtime = { workspace = true }
 
 carbon-core = { workspace = true }
 
-
 agave-snapshots = { workspace = true }
 async-trait = { workspace = true }
+libc = { workspace = true }
 log = { workspace = true }
+percent-encoding = { workspace = true }
 reqwest = { version = "0.12.24", default-features = false, features = ["json", "rustls-tls", "stream"] }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true }
+
+[dev-dependencies]
+solana-hash = { workspace = true }
+solana-runtime = { workspace = true, features = ["dev-context-only-utils"] }
+
+bzip2 = "0.6.1"
+tar = "0.4.46"

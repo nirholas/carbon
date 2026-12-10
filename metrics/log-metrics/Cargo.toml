@@ -1,20 +1,21 @@
 [package]
 name = "carbon-log-metrics"
-version = "0.12.0"
+version = "3.0.0"
+rust-version = { workspace = true }
 description = "Log Metrics"
 license = { workspace = true }
 edition = { workspace = true }
 readme = "README.md"
 repository = { workspace = true }
+homepage = "https://carbon.sevenlabs.org/reference/metrics"
 keywords = ["solana", "log", "metrics"]
 categories = ["encoding"]
 
-[dependencies]
-carbon-core = { workspace = true }
-
-async-trait = { workspace = true }
-log = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
-
 [lib]
 crate-type = ["rlib"]
+
+[dependencies]
+carbon-core = { workspace = true }
+log = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }

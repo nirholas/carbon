@@ -14,6 +14,7 @@ pub struct BuyExactSolInRow {
     pub spendable_sol_in: U64,
     pub min_tokens_out: U64,
     pub track_volume: sqlx::types::Json<OptionBool>,
+    pub partial_fill: sqlx::types::Json<OptionBool>,
     #[sqlx(rename = "__accounts")]
     pub accounts: sqlx::types::Json<Vec<solana_instruction::AccountMeta>>,
 }
@@ -29,6 +30,7 @@ impl BuyExactSolInRow {
             spendable_sol_in: source.spendable_sol_in.into(),
             min_tokens_out: source.min_tokens_out.into(),
             track_volume: sqlx::types::Json(source.track_volume),
+            partial_fill: sqlx::types::Json(source.partial_fill),
             accounts: sqlx::types::Json(accounts),
         }
     }
@@ -41,6 +43,7 @@ impl TryFrom<BuyExactSolInRow> for crate::instructions::buy_exact_sol_in::BuyExa
             spendable_sol_in: *source.spendable_sol_in,
             min_tokens_out: *source.min_tokens_out,
             track_volume: source.track_volume.0,
+            partial_fill: source.partial_fill.0,
         })
     }
 }
@@ -57,10 +60,12 @@ impl carbon_core::postgres::operations::Table
             "__signature",
             "__instruction_index",
             "__stack_height",
+            "__absolute_path",
             "__slot",
             "spendable_sol_in",
             "min_tokens_out",
             "track_volume",
+            "partial_fill",
             "__accounts",
         ]
     }
@@ -75,17 +80,21 @@ impl carbon_core::postgres::operations::Insert for BuyExactSolInRow {
                 "spendable_sol_in",
                 "min_tokens_out",
                 "track_volume",
-                __signature, __instruction_index, __stack_height, __slot, __accounts
+                "partial_fill",
+                __signature, __instruction_index, __stack_height, __absolute_path,
+                __slot, __accounts
             ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
             )"#,
         )
         .bind(&self.spendable_sol_in)
         .bind(&self.min_tokens_out)
         .bind(self.track_volume)
+        .bind(self.partial_fill)
         .bind(&self.instruction_metadata.signature)
         .bind(self.instruction_metadata.instruction_index)
         .bind(self.instruction_metadata.stack_height)
+        .bind(&self.instruction_metadata.absolute_path)
         .bind(&self.instruction_metadata.slot)
         .bind(&self.accounts)
         .execute(pool)
@@ -103,15 +112,18 @@ impl carbon_core::postgres::operations::Upsert for BuyExactSolInRow {
                 "spendable_sol_in",
                 "min_tokens_out",
                 "track_volume",
-                __signature, __instruction_index, __stack_height, __slot, __accounts
+                "partial_fill",
+                __signature, __instruction_index, __stack_height, __absolute_path,
+                __slot, __accounts
             ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
             ) ON CONFLICT (
-                __signature, __instruction_index, __stack_height
+                __signature, __absolute_path
             ) DO UPDATE SET
                 "spendable_sol_in" = EXCLUDED."spendable_sol_in",
                 "min_tokens_out" = EXCLUDED."min_tokens_out",
                 "track_volume" = EXCLUDED."track_volume",
+                "partial_fill" = EXCLUDED."partial_fill",
                 __instruction_index = EXCLUDED.__instruction_index,
                 __stack_height = EXCLUDED.__stack_height,
                 __slot = EXCLUDED.__slot,
@@ -121,9 +133,11 @@ impl carbon_core::postgres::operations::Upsert for BuyExactSolInRow {
         .bind(&self.spendable_sol_in)
         .bind(&self.min_tokens_out)
         .bind(self.track_volume)
+        .bind(self.partial_fill)
         .bind(&self.instruction_metadata.signature)
         .bind(self.instruction_metadata.instruction_index)
         .bind(self.instruction_metadata.stack_height)
+        .bind(&self.instruction_metadata.absolute_path)
         .bind(&self.instruction_metadata.slot)
         .bind(&self.accounts)
         .execute(pool)
@@ -135,21 +149,16 @@ impl carbon_core::postgres::operations::Upsert for BuyExactSolInRow {
 
 #[async_trait::async_trait]
 impl carbon_core::postgres::operations::Delete for BuyExactSolInRow {
-    type Key = (
-        String,
-        carbon_core::postgres::primitives::U32,
-        carbon_core::postgres::primitives::U32,
-    );
+    type Key = (String, Vec<i16>);
 
     async fn delete(key: Self::Key, pool: &sqlx::PgPool) -> carbon_core::error::CarbonResult<()> {
         sqlx::query(
             r#"DELETE FROM buy_exact_sol_in_instruction WHERE
-                __signature = $1 AND __instruction_index = $2 AND __stack_height = $3
+                __signature = $1 AND __absolute_path = $2
             "#,
         )
         .bind(key.0)
         .bind(key.1)
-        .bind(key.2)
         .execute(pool)
         .await
         .map_err(|e| carbon_core::error::Error::Custom(e.to_string()))?;
@@ -158,12 +167,8 @@ impl carbon_core::postgres::operations::Delete for BuyExactSolInRow {
 }
 
 #[async_trait::async_trait]
-impl carbon_core::postgres::operations::LookUp for BuyExactSolInRow {
-    type Key = (
-        String,
-        carbon_core::postgres::primitives::U32,
-        carbon_core::postgres::primitives::U32,
-    );
+impl carbon_core::postgres::operations::Lookup for BuyExactSolInRow {
+    type Key = (String, Vec<i16>);
 
     async fn lookup(
         key: Self::Key,
@@ -171,12 +176,11 @@ impl carbon_core::postgres::operations::LookUp for BuyExactSolInRow {
     ) -> carbon_core::error::CarbonResult<Option<Self>> {
         let row = sqlx::query_as(
             r#"SELECT * FROM buy_exact_sol_in_instruction WHERE
-                __signature = $1 AND __instruction_index = $2 AND __stack_height = $3
+                __signature = $1 AND __absolute_path = $2
             "#,
         )
         .bind(key.0)
         .bind(key.1)
-        .bind(key.2)
         .fetch_optional(pool)
         .await
         .map_err(|e| carbon_core::error::Error::Custom(e.to_string()))?;
@@ -198,6 +202,7 @@ impl sqlx_migrator::Operation<sqlx::Postgres> for BuyExactSolInMigrationOperatio
                 "spendable_sol_in" NUMERIC(20) NOT NULL,
                 "min_tokens_out" NUMERIC(20) NOT NULL,
                 "track_volume" JSONB NOT NULL,
+                "partial_fill" JSONB NOT NULL,
                 -- Instruction metadata
                 __signature TEXT NOT NULL,
                 __instruction_index BIGINT NOT NULL,

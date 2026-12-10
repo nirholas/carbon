@@ -7,72 +7,373 @@ pub mod postgres;
 #[cfg(feature = "graphql")]
 pub mod graphql;
 
-pub mod admin_set_creator;
+pub mod add_quote_control_mint;
+pub mod add_quote_mint;
+pub mod admin_cto;
 pub mod admin_set_idl_authority;
 pub mod admin_update_token_incentives;
 pub mod buy;
+pub mod buy_exact_quote_in_v2;
+pub mod buy_exact_quote_in_v3;
 pub mod buy_exact_sol_in;
+pub mod buy_v2;
+pub mod buy_v3;
+pub mod claim_cashback;
+pub mod claim_cashback_v2;
 pub mod claim_token_incentives;
 pub mod close_user_volume_accumulator;
 pub mod collect_creator_fee;
+pub mod collect_creator_fee_v2;
 pub mod cpi_event;
 pub mod create;
 pub mod create_v2;
+pub mod distribute_creator_fees;
+pub mod distribute_creator_fees_v2;
+pub mod distribute_fee_to_holders;
 pub mod extend_account;
+pub mod get_minimum_distributable_fee;
 pub mod init_user_volume_accumulator;
 pub mod initialize;
+pub mod initialize_quote_control;
 pub mod migrate;
+pub mod migrate_bonding_curve_creator;
+pub mod migrate_v2;
+pub mod multi_hop_curve_swap;
+pub mod remove_quote_control_mint;
+pub mod remove_quote_mint;
 pub mod sell;
+pub mod sell_v2;
+pub mod sell_v3;
 pub mod set_creator;
+pub mod set_max_curve_depth;
 pub mod set_mayhem_virtual_params;
 pub mod set_metaplex_creator;
 pub mod set_params;
+pub mod set_quote_control_admin;
+pub mod set_quote_control_mint_reserves;
+pub mod set_quote_control_reserves_admin;
 pub mod set_reserved_fee_recipients;
+pub mod set_virtual_quote_reserves;
+pub mod sweep_creator_fee;
+pub mod sweep_protocol_fee;
 pub mod sync_user_volume_accumulator;
+pub mod toggle_cashback_enabled;
 pub mod toggle_create_v2;
 pub mod toggle_mayhem_mode;
+pub mod update_buyback_config;
+pub mod update_creator_fee_config;
 pub mod update_global_authority;
+pub mod update_holder_reward_config;
 
 pub use self::{
-    admin_set_creator::*, admin_set_idl_authority::*, admin_update_token_incentives::*, buy::*,
-    buy_exact_sol_in::*, claim_token_incentives::*, close_user_volume_accumulator::*,
-    collect_creator_fee::*, cpi_event::*, create::*, create_v2::*, extend_account::*,
-    init_user_volume_accumulator::*, initialize::*, migrate::*, sell::*, set_creator::*,
-    set_mayhem_virtual_params::*, set_metaplex_creator::*, set_params::*,
-    set_reserved_fee_recipients::*, sync_user_volume_accumulator::*, toggle_create_v2::*,
-    toggle_mayhem_mode::*, update_global_authority::*,
+    add_quote_control_mint::*, add_quote_mint::*, admin_cto::*, admin_set_idl_authority::*,
+    admin_update_token_incentives::*, buy::*, buy_exact_quote_in_v2::*, buy_exact_quote_in_v3::*,
+    buy_exact_sol_in::*, buy_v2::*, buy_v3::*, claim_cashback::*, claim_cashback_v2::*,
+    claim_token_incentives::*, close_user_volume_accumulator::*, collect_creator_fee::*,
+    collect_creator_fee_v2::*, cpi_event::*, create::*, create_v2::*, distribute_creator_fees::*,
+    distribute_creator_fees_v2::*, distribute_fee_to_holders::*, extend_account::*,
+    get_minimum_distributable_fee::*, init_user_volume_accumulator::*, initialize::*,
+    initialize_quote_control::*, migrate::*, migrate_bonding_curve_creator::*, migrate_v2::*,
+    multi_hop_curve_swap::*, remove_quote_control_mint::*, remove_quote_mint::*, sell::*,
+    sell_v2::*, sell_v3::*, set_creator::*, set_max_curve_depth::*, set_mayhem_virtual_params::*,
+    set_metaplex_creator::*, set_params::*, set_quote_control_admin::*,
+    set_quote_control_mint_reserves::*, set_quote_control_reserves_admin::*,
+    set_reserved_fee_recipients::*, set_virtual_quote_reserves::*, sweep_creator_fee::*,
+    sweep_protocol_fee::*, sync_user_volume_accumulator::*, toggle_cashback_enabled::*,
+    toggle_create_v2::*, toggle_mayhem_mode::*, update_buyback_config::*,
+    update_creator_fee_config::*, update_global_authority::*, update_holder_reward_config::*,
 };
 
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(tag = "type", content = "data"))]
+#[cfg_attr(feature = "serde", derive(carbon_core::InstructionType))]
 pub enum PumpfunInstruction {
-    AdminSetCreator(AdminSetCreator),
-    AdminSetIdlAuthority(AdminSetIdlAuthority),
-    AdminUpdateTokenIncentives(AdminUpdateTokenIncentives),
-    Buy(Buy),
-    BuyExactSolIn(BuyExactSolIn),
-    ClaimTokenIncentives(ClaimTokenIncentives),
-    CloseUserVolumeAccumulator(CloseUserVolumeAccumulator),
-    CollectCreatorFee(CollectCreatorFee),
-    Create(Create),
-    CreateV2(CreateV2),
-    ExtendAccount(ExtendAccount),
-    Initialize(Initialize),
-    InitUserVolumeAccumulator(InitUserVolumeAccumulator),
-    Migrate(Migrate),
-    Sell(Sell),
-    SetCreator(SetCreator),
-    SetMayhemVirtualParams(SetMayhemVirtualParams),
-    SetMetaplexCreator(SetMetaplexCreator),
-    SetParams(SetParams),
-    SetReservedFeeRecipients(SetReservedFeeRecipients),
-    SyncUserVolumeAccumulator(SyncUserVolumeAccumulator),
-    ToggleCreateV2(ToggleCreateV2),
-    ToggleMayhemMode(ToggleMayhemMode),
-    UpdateGlobalAuthority(UpdateGlobalAuthority),
-    // Anchor CPI Event Instruction
-    CpiEvent(Box<CpiEvent>),
+    AddQuoteControlMint {
+        program_id: solana_pubkey::Pubkey,
+        data: AddQuoteControlMint,
+        accounts: AddQuoteControlMintInstructionAccounts,
+    },
+    AddQuoteMint {
+        program_id: solana_pubkey::Pubkey,
+        data: AddQuoteMint,
+        accounts: AddQuoteMintInstructionAccounts,
+    },
+    AdminCto {
+        program_id: solana_pubkey::Pubkey,
+        data: AdminCto,
+        accounts: AdminCtoInstructionAccounts,
+    },
+    AdminSetIdlAuthority {
+        program_id: solana_pubkey::Pubkey,
+        data: AdminSetIdlAuthority,
+        accounts: AdminSetIdlAuthorityInstructionAccounts,
+    },
+    AdminUpdateTokenIncentives {
+        program_id: solana_pubkey::Pubkey,
+        data: AdminUpdateTokenIncentives,
+        accounts: AdminUpdateTokenIncentivesInstructionAccounts,
+    },
+    Buy {
+        program_id: solana_pubkey::Pubkey,
+        data: Buy,
+        accounts: BuyInstructionAccounts,
+    },
+    BuyExactQuoteInV2 {
+        program_id: solana_pubkey::Pubkey,
+        data: BuyExactQuoteInV2,
+        accounts: BuyExactQuoteInV2InstructionAccounts,
+    },
+    BuyExactQuoteInV3 {
+        program_id: solana_pubkey::Pubkey,
+        data: BuyExactQuoteInV3,
+        accounts: BuyExactQuoteInV3InstructionAccounts,
+    },
+    BuyExactSolIn {
+        program_id: solana_pubkey::Pubkey,
+        data: BuyExactSolIn,
+        accounts: BuyExactSolInInstructionAccounts,
+    },
+    BuyV2 {
+        program_id: solana_pubkey::Pubkey,
+        data: BuyV2,
+        accounts: BuyV2InstructionAccounts,
+    },
+    BuyV3 {
+        program_id: solana_pubkey::Pubkey,
+        data: BuyV3,
+        accounts: BuyV3InstructionAccounts,
+    },
+    ClaimCashback {
+        program_id: solana_pubkey::Pubkey,
+        data: ClaimCashback,
+        accounts: ClaimCashbackInstructionAccounts,
+    },
+    ClaimCashbackV2 {
+        program_id: solana_pubkey::Pubkey,
+        data: ClaimCashbackV2,
+        accounts: ClaimCashbackV2InstructionAccounts,
+    },
+    ClaimTokenIncentives {
+        program_id: solana_pubkey::Pubkey,
+        data: ClaimTokenIncentives,
+        accounts: ClaimTokenIncentivesInstructionAccounts,
+    },
+    CloseUserVolumeAccumulator {
+        program_id: solana_pubkey::Pubkey,
+        data: CloseUserVolumeAccumulator,
+        accounts: CloseUserVolumeAccumulatorInstructionAccounts,
+    },
+    CollectCreatorFee {
+        program_id: solana_pubkey::Pubkey,
+        data: CollectCreatorFee,
+        accounts: CollectCreatorFeeInstructionAccounts,
+    },
+    CollectCreatorFeeV2 {
+        program_id: solana_pubkey::Pubkey,
+        data: CollectCreatorFeeV2,
+        accounts: CollectCreatorFeeV2InstructionAccounts,
+    },
+    Create {
+        program_id: solana_pubkey::Pubkey,
+        data: Create,
+        accounts: CreateInstructionAccounts,
+    },
+    CreateV2 {
+        program_id: solana_pubkey::Pubkey,
+        data: CreateV2,
+        accounts: CreateV2InstructionAccounts,
+    },
+    DistributeCreatorFees {
+        program_id: solana_pubkey::Pubkey,
+        data: DistributeCreatorFees,
+        accounts: DistributeCreatorFeesInstructionAccounts,
+    },
+    DistributeCreatorFeesV2 {
+        program_id: solana_pubkey::Pubkey,
+        data: DistributeCreatorFeesV2,
+        accounts: DistributeCreatorFeesV2InstructionAccounts,
+    },
+    DistributeFeeToHolders {
+        program_id: solana_pubkey::Pubkey,
+        data: DistributeFeeToHolders,
+        accounts: DistributeFeeToHoldersInstructionAccounts,
+    },
+    ExtendAccount {
+        program_id: solana_pubkey::Pubkey,
+        data: ExtendAccount,
+        accounts: ExtendAccountInstructionAccounts,
+    },
+    GetMinimumDistributableFee {
+        program_id: solana_pubkey::Pubkey,
+        data: GetMinimumDistributableFee,
+        accounts: GetMinimumDistributableFeeInstructionAccounts,
+    },
+    Initialize {
+        program_id: solana_pubkey::Pubkey,
+        data: Initialize,
+        accounts: InitializeInstructionAccounts,
+    },
+    InitializeQuoteControl {
+        program_id: solana_pubkey::Pubkey,
+        data: InitializeQuoteControl,
+        accounts: InitializeQuoteControlInstructionAccounts,
+    },
+    InitUserVolumeAccumulator {
+        program_id: solana_pubkey::Pubkey,
+        data: InitUserVolumeAccumulator,
+        accounts: InitUserVolumeAccumulatorInstructionAccounts,
+    },
+    Migrate {
+        program_id: solana_pubkey::Pubkey,
+        data: Migrate,
+        accounts: MigrateInstructionAccounts,
+    },
+    MigrateBondingCurveCreator {
+        program_id: solana_pubkey::Pubkey,
+        data: MigrateBondingCurveCreator,
+        accounts: MigrateBondingCurveCreatorInstructionAccounts,
+    },
+    MigrateV2 {
+        program_id: solana_pubkey::Pubkey,
+        data: MigrateV2,
+        accounts: MigrateV2InstructionAccounts,
+    },
+    MultiHopCurveSwap {
+        program_id: solana_pubkey::Pubkey,
+        data: MultiHopCurveSwap,
+        accounts: MultiHopCurveSwapInstructionAccounts,
+    },
+    RemoveQuoteControlMint {
+        program_id: solana_pubkey::Pubkey,
+        data: RemoveQuoteControlMint,
+        accounts: RemoveQuoteControlMintInstructionAccounts,
+    },
+    RemoveQuoteMint {
+        program_id: solana_pubkey::Pubkey,
+        data: RemoveQuoteMint,
+        accounts: RemoveQuoteMintInstructionAccounts,
+    },
+    Sell {
+        program_id: solana_pubkey::Pubkey,
+        data: Sell,
+        accounts: SellInstructionAccounts,
+    },
+    SellV2 {
+        program_id: solana_pubkey::Pubkey,
+        data: SellV2,
+        accounts: SellV2InstructionAccounts,
+    },
+    SellV3 {
+        program_id: solana_pubkey::Pubkey,
+        data: SellV3,
+        accounts: SellV3InstructionAccounts,
+    },
+    SetCreator {
+        program_id: solana_pubkey::Pubkey,
+        data: SetCreator,
+        accounts: SetCreatorInstructionAccounts,
+    },
+    SetMaxCurveDepth {
+        program_id: solana_pubkey::Pubkey,
+        data: SetMaxCurveDepth,
+        accounts: SetMaxCurveDepthInstructionAccounts,
+    },
+    SetMayhemVirtualParams {
+        program_id: solana_pubkey::Pubkey,
+        data: SetMayhemVirtualParams,
+        accounts: SetMayhemVirtualParamsInstructionAccounts,
+    },
+    SetMetaplexCreator {
+        program_id: solana_pubkey::Pubkey,
+        data: SetMetaplexCreator,
+        accounts: SetMetaplexCreatorInstructionAccounts,
+    },
+    SetParams {
+        program_id: solana_pubkey::Pubkey,
+        data: SetParams,
+        accounts: SetParamsInstructionAccounts,
+    },
+    SetQuoteControlAdmin {
+        program_id: solana_pubkey::Pubkey,
+        data: SetQuoteControlAdmin,
+        accounts: SetQuoteControlAdminInstructionAccounts,
+    },
+    SetQuoteControlMintReserves {
+        program_id: solana_pubkey::Pubkey,
+        data: SetQuoteControlMintReserves,
+        accounts: SetQuoteControlMintReservesInstructionAccounts,
+    },
+    SetQuoteControlReservesAdmin {
+        program_id: solana_pubkey::Pubkey,
+        data: SetQuoteControlReservesAdmin,
+        accounts: SetQuoteControlReservesAdminInstructionAccounts,
+    },
+    SetReservedFeeRecipients {
+        program_id: solana_pubkey::Pubkey,
+        data: SetReservedFeeRecipients,
+        accounts: SetReservedFeeRecipientsInstructionAccounts,
+    },
+    SetVirtualQuoteReserves {
+        program_id: solana_pubkey::Pubkey,
+        data: SetVirtualQuoteReserves,
+        accounts: SetVirtualQuoteReservesInstructionAccounts,
+    },
+    SweepCreatorFee {
+        program_id: solana_pubkey::Pubkey,
+        data: SweepCreatorFee,
+        accounts: SweepCreatorFeeInstructionAccounts,
+    },
+    SweepProtocolFee {
+        program_id: solana_pubkey::Pubkey,
+        data: SweepProtocolFee,
+        accounts: SweepProtocolFeeInstructionAccounts,
+    },
+    SyncUserVolumeAccumulator {
+        program_id: solana_pubkey::Pubkey,
+        data: SyncUserVolumeAccumulator,
+        accounts: SyncUserVolumeAccumulatorInstructionAccounts,
+    },
+    ToggleCashbackEnabled {
+        program_id: solana_pubkey::Pubkey,
+        data: ToggleCashbackEnabled,
+        accounts: ToggleCashbackEnabledInstructionAccounts,
+    },
+    ToggleCreateV2 {
+        program_id: solana_pubkey::Pubkey,
+        data: ToggleCreateV2,
+        accounts: ToggleCreateV2InstructionAccounts,
+    },
+    ToggleMayhemMode {
+        program_id: solana_pubkey::Pubkey,
+        data: ToggleMayhemMode,
+        accounts: ToggleMayhemModeInstructionAccounts,
+    },
+    UpdateBuybackConfig {
+        program_id: solana_pubkey::Pubkey,
+        data: UpdateBuybackConfig,
+        accounts: UpdateBuybackConfigInstructionAccounts,
+    },
+    UpdateCreatorFeeConfig {
+        program_id: solana_pubkey::Pubkey,
+        data: UpdateCreatorFeeConfig,
+        accounts: UpdateCreatorFeeConfigInstructionAccounts,
+    },
+    UpdateGlobalAuthority {
+        program_id: solana_pubkey::Pubkey,
+        data: UpdateGlobalAuthority,
+        accounts: UpdateGlobalAuthorityInstructionAccounts,
+    },
+    UpdateHolderRewardConfig {
+        program_id: solana_pubkey::Pubkey,
+        data: UpdateHolderRewardConfig,
+        accounts: UpdateHolderRewardConfigInstructionAccounts,
+    },
+    CpiEvent {
+        program_id: solana_pubkey::Pubkey,
+        data: CpiEvent,
+        accounts: CpiEventInstructionAccounts,
+    },
 }
 
 impl carbon_core::instruction::InstructionDecoder<'_> for PumpfunDecoder {
@@ -81,249 +382,71 @@ impl carbon_core::instruction::InstructionDecoder<'_> for PumpfunDecoder {
     fn decode_instruction(
         &self,
         instruction: &solana_instruction::Instruction,
-    ) -> Option<carbon_core::instruction::DecodedInstruction<Self::InstructionType>> {
+    ) -> Option<Self::InstructionType> {
         if instruction.program_id != PROGRAM_ID {
             return None;
         }
 
-        let data = instruction.data.as_slice();
-
-        {
-            if let Some(decoded) = admin_set_creator::AdminSetCreator::decode(data) {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::AdminSetCreator(decoded),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-        {
-            if let Some(decoded) = admin_set_idl_authority::AdminSetIdlAuthority::decode(data) {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::AdminSetIdlAuthority(decoded),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-        {
-            if let Some(decoded) =
-                admin_update_token_incentives::AdminUpdateTokenIncentives::decode(data)
-            {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::AdminUpdateTokenIncentives(decoded),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-        {
-            if let Some(decoded) = buy::Buy::decode(data) {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::Buy(decoded),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-        {
-            if let Some(decoded) = buy_exact_sol_in::BuyExactSolIn::decode(data) {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::BuyExactSolIn(decoded),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-        {
-            if let Some(decoded) = claim_token_incentives::ClaimTokenIncentives::decode(data) {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::ClaimTokenIncentives(decoded),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-        {
-            if let Some(decoded) =
-                close_user_volume_accumulator::CloseUserVolumeAccumulator::decode(data)
-            {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::CloseUserVolumeAccumulator(decoded),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-        {
-            if let Some(decoded) = collect_creator_fee::CollectCreatorFee::decode(data) {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::CollectCreatorFee(decoded),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-        {
-            if let Some(decoded) = create::Create::decode(data) {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::Create(decoded),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-        {
-            if let Some(decoded) = create_v2::CreateV2::decode(data) {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::CreateV2(decoded),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-        {
-            if let Some(decoded) = extend_account::ExtendAccount::decode(data) {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::ExtendAccount(decoded),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-        {
-            if let Some(decoded) =
-                init_user_volume_accumulator::InitUserVolumeAccumulator::decode(data)
-            {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::InitUserVolumeAccumulator(decoded),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-        {
-            if let Some(decoded) = initialize::Initialize::decode(data) {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::Initialize(decoded),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-        {
-            if let Some(decoded) = migrate::Migrate::decode(data) {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::Migrate(decoded),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-        {
-            if let Some(decoded) = sell::Sell::decode(data) {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::Sell(decoded),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-        {
-            if let Some(decoded) = set_creator::SetCreator::decode(data) {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::SetCreator(decoded),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-        {
-            if let Some(decoded) = set_mayhem_virtual_params::SetMayhemVirtualParams::decode(data) {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::SetMayhemVirtualParams(decoded),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-        {
-            if let Some(decoded) = set_metaplex_creator::SetMetaplexCreator::decode(data) {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::SetMetaplexCreator(decoded),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-        {
-            if let Some(decoded) = set_params::SetParams::decode(data) {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::SetParams(decoded),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-        {
-            if let Some(decoded) =
-                set_reserved_fee_recipients::SetReservedFeeRecipients::decode(data)
-            {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::SetReservedFeeRecipients(decoded),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-        {
-            if let Some(decoded) =
-                sync_user_volume_accumulator::SyncUserVolumeAccumulator::decode(data)
-            {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::SyncUserVolumeAccumulator(decoded),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-        {
-            if let Some(decoded) = toggle_create_v2::ToggleCreateV2::decode(data) {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::ToggleCreateV2(decoded),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-        {
-            if let Some(decoded) = toggle_mayhem_mode::ToggleMayhemMode::decode(data) {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::ToggleMayhemMode(decoded),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-        {
-            if let Some(decoded) = update_global_authority::UpdateGlobalAuthority::decode(data) {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::UpdateGlobalAuthority(decoded),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-        {
-            if let Some(decoded) = cpi_event::CpiEvent::decode(data) {
-                return Some(carbon_core::instruction::DecodedInstruction {
-                    program_id: instruction.program_id,
-                    data: PumpfunInstruction::CpiEvent(Box::new(decoded)),
-                    accounts: instruction.accounts.clone(),
-                });
-            }
-        }
-
-        None
+        carbon_core::try_decode_instructions!(
+            instruction,
+            PROGRAM_ID,
+            PumpfunInstruction::CpiEvent => CpiEvent,
+            PumpfunInstruction::AddQuoteControlMint => AddQuoteControlMint,
+            PumpfunInstruction::AddQuoteMint => AddQuoteMint,
+            PumpfunInstruction::AdminCto => AdminCto,
+            PumpfunInstruction::AdminSetIdlAuthority => AdminSetIdlAuthority,
+            PumpfunInstruction::AdminUpdateTokenIncentives => AdminUpdateTokenIncentives,
+            PumpfunInstruction::Buy => Buy,
+            PumpfunInstruction::BuyExactQuoteInV2 => BuyExactQuoteInV2,
+            PumpfunInstruction::BuyExactQuoteInV3 => BuyExactQuoteInV3,
+            PumpfunInstruction::BuyExactSolIn => BuyExactSolIn,
+            PumpfunInstruction::BuyV2 => BuyV2,
+            PumpfunInstruction::BuyV3 => BuyV3,
+            PumpfunInstruction::ClaimCashback => ClaimCashback,
+            PumpfunInstruction::ClaimCashbackV2 => ClaimCashbackV2,
+            PumpfunInstruction::ClaimTokenIncentives => ClaimTokenIncentives,
+            PumpfunInstruction::CloseUserVolumeAccumulator => CloseUserVolumeAccumulator,
+            PumpfunInstruction::CollectCreatorFee => CollectCreatorFee,
+            PumpfunInstruction::CollectCreatorFeeV2 => CollectCreatorFeeV2,
+            PumpfunInstruction::Create => Create,
+            PumpfunInstruction::CreateV2 => CreateV2,
+            PumpfunInstruction::DistributeCreatorFees => DistributeCreatorFees,
+            PumpfunInstruction::DistributeCreatorFeesV2 => DistributeCreatorFeesV2,
+            PumpfunInstruction::DistributeFeeToHolders => DistributeFeeToHolders,
+            PumpfunInstruction::ExtendAccount => ExtendAccount,
+            PumpfunInstruction::GetMinimumDistributableFee => GetMinimumDistributableFee,
+            PumpfunInstruction::Initialize => Initialize,
+            PumpfunInstruction::InitializeQuoteControl => InitializeQuoteControl,
+            PumpfunInstruction::InitUserVolumeAccumulator => InitUserVolumeAccumulator,
+            PumpfunInstruction::Migrate => Migrate,
+            PumpfunInstruction::MigrateBondingCurveCreator => MigrateBondingCurveCreator,
+            PumpfunInstruction::MigrateV2 => MigrateV2,
+            PumpfunInstruction::MultiHopCurveSwap => MultiHopCurveSwap,
+            PumpfunInstruction::RemoveQuoteControlMint => RemoveQuoteControlMint,
+            PumpfunInstruction::RemoveQuoteMint => RemoveQuoteMint,
+            PumpfunInstruction::Sell => Sell,
+            PumpfunInstruction::SellV2 => SellV2,
+            PumpfunInstruction::SellV3 => SellV3,
+            PumpfunInstruction::SetCreator => SetCreator,
+            PumpfunInstruction::SetMaxCurveDepth => SetMaxCurveDepth,
+            PumpfunInstruction::SetMayhemVirtualParams => SetMayhemVirtualParams,
+            PumpfunInstruction::SetMetaplexCreator => SetMetaplexCreator,
+            PumpfunInstruction::SetParams => SetParams,
+            PumpfunInstruction::SetQuoteControlAdmin => SetQuoteControlAdmin,
+            PumpfunInstruction::SetQuoteControlMintReserves => SetQuoteControlMintReserves,
+            PumpfunInstruction::SetQuoteControlReservesAdmin => SetQuoteControlReservesAdmin,
+            PumpfunInstruction::SetReservedFeeRecipients => SetReservedFeeRecipients,
+            PumpfunInstruction::SetVirtualQuoteReserves => SetVirtualQuoteReserves,
+            PumpfunInstruction::SweepCreatorFee => SweepCreatorFee,
+            PumpfunInstruction::SweepProtocolFee => SweepProtocolFee,
+            PumpfunInstruction::SyncUserVolumeAccumulator => SyncUserVolumeAccumulator,
+            PumpfunInstruction::ToggleCashbackEnabled => ToggleCashbackEnabled,
+            PumpfunInstruction::ToggleCreateV2 => ToggleCreateV2,
+            PumpfunInstruction::ToggleMayhemMode => ToggleMayhemMode,
+            PumpfunInstruction::UpdateBuybackConfig => UpdateBuybackConfig,
+            PumpfunInstruction::UpdateCreatorFeeConfig => UpdateCreatorFeeConfig,
+            PumpfunInstruction::UpdateGlobalAuthority => UpdateGlobalAuthority,
+            PumpfunInstruction::UpdateHolderRewardConfig => UpdateHolderRewardConfig,
+        )
     }
 }

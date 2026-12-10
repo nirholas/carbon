@@ -2,8 +2,8 @@
 
 #[tokio::main]
 pub async fn main() -> CarbonResult<()> {
-    env_logger::init();
     dotenv::dotenv().ok();
+    env_logger::init();
 {% if data_source.module_name == "yellowstone_grpc" or data_source.module_name == "helius_laserstream" %}
     // NOTE: Workaround, that solving issue https://github.com/rustls/rustls/issues/1877
     rustls::crypto::aws_lc_rs::default_provider()
@@ -46,40 +46,52 @@ pub async fn main() -> CarbonResult<()> {
 
     let mut pipeline = carbon_core::pipeline::Pipeline::builder()
         .datasource(datasource)
-        .metrics(Arc::new({{ metrics.name }}Metrics::new()))
-        .metrics_flush_interval(5)
+        .metrics(Arc::new({% if metrics.name == "Log" %}{{ metrics.name }}Metrics::new_with_flush_interval(5){% else %}{{ metrics.name }}Metrics::new(){% endif %}))
         {%- if withPostgres %}
         {%- if useGenericPostgres %}
         {%- for decoder in decoders %}
+        {%- if withAccountPipe %}
         .account(
             {{ decoder.name }}Decoder,
             PostgresJsonAccountProcessor::<{{ decoder.name }}Account>::new(pool.clone()),
         )
+        {%- endif %}
+        {%- if withInstructionPipe %}
         .instruction(
             {{ decoder.name }}Decoder,
             PostgresJsonInstructionProcessor::<{{ decoder.name }}Instruction>::new(pool.clone()),
         )
+        {%- endif %}
         {%- endfor %}
         {%- else %}
         {%- for decoder in decoders %}
+        {%- if withAccountPipe %}
         .account(
             {{ decoder.name }}Decoder,
             PostgresAccountProcessor::<{{ decoder.name }}Account, {{ decoder.name }}AccountWithMetadata>::new(pool.clone()),
         )
+        {%- endif %}
+        {%- if withInstructionPipe %}
         .instruction(
             {{ decoder.name }}Decoder,
             PostgresInstructionProcessor::<{{ decoder.name }}Instruction, {{ decoder.name }}InstructionWithMetadata>::new(pool.clone()),
         )
+        {%- endif %}
         {%- endfor %}
         {%- endif %}
         {%- else %}
         {%- for decoder in decoders %}
+        {%- if withAccountPipe %}
+        .account({{ decoder.name }}Decoder, {{ decoder.name }}AccountProcessor)
+        {%- endif %}
+        {%- if withInstructionPipe %}
         .instruction({{ decoder.name }}Decoder, {{ decoder.name }}InstructionProcessor)
+        {%- endif %}
         {%- endfor %}
         {%- endif %}
         .shutdown_strategy(carbon_core::pipeline::ShutdownStrategy::Immediate)
         .build()?;
-{% if withGraphQL %}
+{% if withGraphql %}
     tokio::select! {
         res = run_graphql(Arc::new(pool.clone())) => {
             res?;
@@ -94,7 +106,7 @@ pub async fn main() -> CarbonResult<()> {
 
     Ok(())
 }
-{%- if withGraphQL %}
+{%- if withGraphql %}
 
 async fn run_graphql(pool: Arc<sqlx::PgPool>) -> CarbonResult<()> {
     {%- for decoder in decoders %}
@@ -115,33 +127,47 @@ async fn run_graphql(pool: Arc<sqlx::PgPool>) -> CarbonResult<()> {
 
 {%- if not withPostgres %}
 {%- for decoder in decoders %} 
-pub struct {{ decoder.name }}InstructionProcessor;
+{%- if withAccountPipe %}
 
-#[async_trait]
-impl Processor for {{ decoder.name }}InstructionProcessor {
-    type InputType = (
-        InstructionMetadata,
-        DecodedInstruction<{{ decoder.name }}Instruction>,
-        NestedInstructions,
-        solana_instruction::Instruction,
-    );
+pub struct {{ decoder.name }}AccountProcessor;
 
+impl Processor<AccountProcessorInputType<'_, {{ decoder.name }}Account>> for {{ decoder.name }}AccountProcessor {
     async fn process(
         &mut self,
-        (metadata, instruction, _nested_instructions, _raw_instruction): Self::InputType,
-        _metrics: Arc<MetricsCollection>,
+        input: &AccountProcessorInputType<'_, {{ decoder.name }}Account>,
     ) -> CarbonResult<()> {
-        let signature = metadata.transaction_metadata.signature;
-        let accounts = instruction.accounts;
+        let pubkey = input.metadata.pubkey;
 
-        log::info!("received the {{ decoder.name }} instruction, sig: {}, accounts len: {}", signature, accounts.len());
-        
-        match instruction.data {
+        log::info!("received the {{ decoder.name }} account, pubkey: {}", pubkey);
+
+        match &input.decoded_account.data {
             _ => {}
         };
 
         Ok(())
     }
 }
+{%- endif %}
+{%- if withInstructionPipe %}
+
+pub struct {{ decoder.name }}InstructionProcessor;
+
+impl Processor<InstructionProcessorInputType<'_, {{ decoder.name }}Instruction>> for {{ decoder.name }}InstructionProcessor {
+    async fn process(
+        &mut self,
+        input: &InstructionProcessorInputType<'_, {{ decoder.name }}Instruction>,
+    ) -> CarbonResult<()> {
+        let signature = input.metadata.transaction_metadata.signature;
+
+        log::info!("received the {{ decoder.name }} instruction, sig: {}", signature);
+
+        match input.decoded_instruction {
+            _ => {}
+        };
+
+        Ok(())
+    }
+}
+{%- endif %}
 {%- endfor %}
 {%- endif %}

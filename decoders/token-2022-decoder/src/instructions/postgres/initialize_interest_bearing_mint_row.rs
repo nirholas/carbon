@@ -22,7 +22,7 @@ impl InitializeInterestBearingMintRow {
     ) -> Self {
         Self {
             instruction_metadata: metadata.into(),
-            rate_authority: source.rate_authority.map(|value| value.into()),
+            rate_authority: source.rate_authority.0.map(|value| value.into()),
             rate: source.rate,
             accounts: sqlx::types::Json(accounts),
         }
@@ -35,7 +35,7 @@ impl TryFrom<InitializeInterestBearingMintRow>
     type Error = carbon_core::error::Error;
     fn try_from(source: InitializeInterestBearingMintRow) -> Result<Self, Self::Error> {
         Ok(Self {
-            rate_authority: source.rate_authority.map(|value| *value),
+            rate_authority: source.rate_authority.map(|value| *value).into(),
             rate: source.rate,
         })
     }
@@ -53,6 +53,7 @@ impl carbon_core::postgres::operations::Table
             "__signature",
             "__instruction_index",
             "__stack_height",
+            "__absolute_path",
             "__slot",
             "rate_authority",
             "rate",
@@ -69,9 +70,10 @@ impl carbon_core::postgres::operations::Insert for InitializeInterestBearingMint
             INSERT INTO initialize_interest_bearing_mint_instruction (
                 "rate_authority",
                 "rate",
-                __signature, __instruction_index, __stack_height, __slot, __accounts
+                __signature, __instruction_index, __stack_height, __absolute_path,
+                __slot, __accounts
             ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7
+                $1, $2, $3, $4, $5, $6, $7, $8
             )"#,
         )
         .bind(self.rate_authority)
@@ -79,6 +81,7 @@ impl carbon_core::postgres::operations::Insert for InitializeInterestBearingMint
         .bind(&self.instruction_metadata.signature)
         .bind(self.instruction_metadata.instruction_index)
         .bind(self.instruction_metadata.stack_height)
+        .bind(&self.instruction_metadata.absolute_path)
         .bind(&self.instruction_metadata.slot)
         .bind(&self.accounts)
         .execute(pool)
@@ -95,11 +98,12 @@ impl carbon_core::postgres::operations::Upsert for InitializeInterestBearingMint
             r#"INSERT INTO initialize_interest_bearing_mint_instruction (
                 "rate_authority",
                 "rate",
-                __signature, __instruction_index, __stack_height, __slot, __accounts
+                __signature, __instruction_index, __stack_height, __absolute_path,
+                __slot, __accounts
             ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7
+                $1, $2, $3, $4, $5, $6, $7, $8
             ) ON CONFLICT (
-                __signature, __instruction_index, __stack_height
+                __signature, __absolute_path
             ) DO UPDATE SET
                 "rate_authority" = EXCLUDED."rate_authority",
                 "rate" = EXCLUDED."rate",
@@ -114,6 +118,7 @@ impl carbon_core::postgres::operations::Upsert for InitializeInterestBearingMint
         .bind(&self.instruction_metadata.signature)
         .bind(self.instruction_metadata.instruction_index)
         .bind(self.instruction_metadata.stack_height)
+        .bind(&self.instruction_metadata.absolute_path)
         .bind(&self.instruction_metadata.slot)
         .bind(&self.accounts)
         .execute(pool)
@@ -125,21 +130,16 @@ impl carbon_core::postgres::operations::Upsert for InitializeInterestBearingMint
 
 #[async_trait::async_trait]
 impl carbon_core::postgres::operations::Delete for InitializeInterestBearingMintRow {
-    type Key = (
-        String,
-        carbon_core::postgres::primitives::U32,
-        carbon_core::postgres::primitives::U32,
-    );
+    type Key = (String, Vec<i16>);
 
     async fn delete(key: Self::Key, pool: &sqlx::PgPool) -> carbon_core::error::CarbonResult<()> {
         sqlx::query(
             r#"DELETE FROM initialize_interest_bearing_mint_instruction WHERE
-                __signature = $1 AND __instruction_index = $2 AND __stack_height = $3
+                __signature = $1 AND __absolute_path = $2
             "#,
         )
         .bind(key.0)
         .bind(key.1)
-        .bind(key.2)
         .execute(pool)
         .await
         .map_err(|e| carbon_core::error::Error::Custom(e.to_string()))?;
@@ -148,12 +148,8 @@ impl carbon_core::postgres::operations::Delete for InitializeInterestBearingMint
 }
 
 #[async_trait::async_trait]
-impl carbon_core::postgres::operations::LookUp for InitializeInterestBearingMintRow {
-    type Key = (
-        String,
-        carbon_core::postgres::primitives::U32,
-        carbon_core::postgres::primitives::U32,
-    );
+impl carbon_core::postgres::operations::Lookup for InitializeInterestBearingMintRow {
+    type Key = (String, Vec<i16>);
 
     async fn lookup(
         key: Self::Key,
@@ -161,12 +157,11 @@ impl carbon_core::postgres::operations::LookUp for InitializeInterestBearingMint
     ) -> carbon_core::error::CarbonResult<Option<Self>> {
         let row = sqlx::query_as(
             r#"SELECT * FROM initialize_interest_bearing_mint_instruction WHERE
-                __signature = $1 AND __instruction_index = $2 AND __stack_height = $3
+                __signature = $1 AND __absolute_path = $2
             "#,
         )
         .bind(key.0)
         .bind(key.1)
-        .bind(key.2)
         .fetch_optional(pool)
         .await
         .map_err(|e| carbon_core::error::Error::Custom(e.to_string()))?;

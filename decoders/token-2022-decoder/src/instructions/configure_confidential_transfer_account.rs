@@ -37,7 +37,6 @@ pub struct ConfigureConfidentialTransferAccountInstructionAccounts {
     pub token: solana_pubkey::Pubkey,
     pub mint: solana_pubkey::Pubkey,
     pub instructions_sysvar_or_context_state: solana_pubkey::Pubkey,
-    pub record: Option<solana_pubkey::Pubkey>,
     pub authority: solana_pubkey::Pubkey,
     pub remaining: Vec<solana_instruction::AccountMeta>,
 }
@@ -58,7 +57,7 @@ impl ConfigureConfidentialTransferAccount {
 
         let mut data_slice = data;
 
-        data_slice = &data_slice[1..];
+        data_slice = &data_slice[2..];
 
         borsh::BorshDeserialize::deserialize(&mut data_slice).ok()
     }
@@ -75,7 +74,6 @@ impl ArrangeAccounts for ConfigureConfidentialTransferAccount {
         let token = next_account(&mut iter)?;
         let mint = next_account(&mut iter)?;
         let instructions_sysvar_or_context_state = next_account(&mut iter)?;
-        let record = next_account(&mut iter);
         let authority = next_account(&mut iter)?;
 
         let remaining = iter.as_slice();
@@ -84,7 +82,6 @@ impl ArrangeAccounts for ConfigureConfidentialTransferAccount {
             token,
             mint,
             instructions_sysvar_or_context_state,
-            record,
             authority,
             remaining: remaining.to_vec(),
         })

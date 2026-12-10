@@ -2,7 +2,7 @@
  * Carbon Version Registry
  *
  * Centralized registry for all Rust crate versions used in Carbon code generation.
- * This package version matches the Rust workspace version.
+ * Carbon-owned entries track the current supported Rust release line.
  */
 
 export type CrateDependency =
@@ -16,53 +16,66 @@ export type CrateDependency =
           defaultFeatures?: boolean;
       };
 
+export const CARBON_VERSION = '3.0.0';
+export const CARBON_MSRV = '1.98.1';
+
 export const VERSIONS: Record<string, CrateDependency> = {
     /// Carbon crates
     'carbon-core': {
-        version: '0.12.0',
+        version: CARBON_VERSION,
         defaultFeatures: false,
     },
-    'carbon-test-utils': '0.12.0',
-    'carbon-log-metrics': '0.12.0',
-    'carbon-prometheus-metrics': '0.12.0',
-    'carbon-helius-atlas-ws-datasource': '0.12.0',
-    'carbon-helius-laserstream-datasource': '0.12.0',
-    'carbon-jito-shredstream-grpc-datasource': '0.12.0',
-    'carbon-rpc-block-crawler-datasource': '0.12.0',
-    'carbon-rpc-block-subscribe-datasource': '0.12.0',
-    'carbon-rpc-program-subscribe-datasource': '0.12.0',
-    'carbon-rpc-transaction-crawler-datasource': '0.12.0',
-    'carbon-stream-message-datasource': '0.12.0',
-    'carbon-yellowstone-grpc-datasource': '0.12.0',
+    'carbon-test-utils': CARBON_VERSION,
+    'carbon-log-metrics': CARBON_VERSION,
+    'carbon-prometheus-metrics': CARBON_VERSION,
+    'carbon-helius-gpa-v2-datasource': CARBON_VERSION,
+    'carbon-helius-gtfa-datasource': CARBON_VERSION,
+    'carbon-helius-laserstream-datasource': CARBON_VERSION,
+    'carbon-jetstreamer-datasource': CARBON_VERSION,
+    'carbon-rpc-block-crawler-datasource': CARBON_VERSION,
+    'carbon-rpc-block-subscribe-datasource': CARBON_VERSION,
+    'carbon-rpc-gpa-datasource': CARBON_VERSION,
+    'carbon-rpc-program-subscribe-datasource': CARBON_VERSION,
+    'carbon-rpc-transaction-crawler-datasource': CARBON_VERSION,
+    'carbon-stream-message-datasource': CARBON_VERSION,
+    'carbon-validator-snapshot-datasource': CARBON_VERSION,
+    'carbon-yellowstone-grpc-datasource': CARBON_VERSION,
     /// Solana crates
-    'solana-account': '^3.0.0',
-    'solana-account-decoder': '^3.0.0',
-    'solana-client': '^3.0.0',
+    'solana-account': '5.0.0',
+    'solana-account-decoder': {
+        version: '=4.4.2',
+        features: ['agave-unstable-api'],
+    },
+    'solana-client': '=4.4.2',
     'solana-instruction': {
-        version: '^3.0.0',
+        version: '4.0.0',
         defaultFeatures: false,
     },
     'solana-pubkey': {
-        version: '^3.0.0',
+        version: '4.2.1',
         features: ['borsh'],
     },
-    'solana-commitment-config': '^3.0.0',
+    'solana-commitment-config': '3.1.1',
+    'solana-transaction-status': {
+        version: '=4.4.2',
+        features: ['agave-unstable-api'],
+    },
     /// SPL Token 2022 dependencies
-    'solana-program-pack': '^3.0.0',
-    'spl-token-2022': '10.0.0',
+    'solana-program-pack': '3.1.0',
+    'spl-token-2022': '11.0.0',
+    'spl-token-interface': '3.0.0',
     'spl-pod': {
-        version: '0.7.1',
+        version: '0.7.3',
         features: ['borsh'],
     },
-    'spl-token-metadata-interface': '0.8.0',
-    'spl-token-group-interface': '0.7.1',
-    'spl-type-length-value': '0.9.0',
+    'spl-token-metadata-interface': '1.0.0',
+    'spl-token-group-interface': '0.7.2',
+    'spl-type-length-value': '0.9.1',
     'yellowstone-grpc-client': {
-        version: '10.0.0',
+        version: '15.0.0',
     },
     'yellowstone-grpc-proto': {
-        version: '10.0.0',
-        features: ['convert'],
+        version: '14.0.1',
     },
     /// Other crates
     borsh: '1.5.1',
@@ -71,10 +84,7 @@ export const VERSIONS: Record<string, CrateDependency> = {
     juniper: '0.16.2',
     axum: '0.8.7',
     rustls: '0.23',
-    helius: {
-        git: 'https://github.com/helius-labs/helius-rust-sdk',
-        rev: 'f62d528283ca009acacebdd343a8cf2bc0fd09cd',
-    },
+    helius: '3.0.1',
     'futures-util': '0.3.31',
     serde: {
         version: '1.0.228',

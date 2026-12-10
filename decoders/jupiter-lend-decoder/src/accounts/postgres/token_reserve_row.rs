@@ -187,7 +187,7 @@ impl carbon_core::postgres::operations::Insert for TokenReserveRow {
 impl carbon_core::postgres::operations::Upsert for TokenReserveRow {
     async fn upsert(&self, pool: &sqlx::PgPool) -> carbon_core::error::CarbonResult<()> {
         sqlx::query(
-            r#"INSERT INTO token_reserve_account (
+            r#"INSERT INTO token_reserve_account AS stored (
                 "mint",
                 "vault",
                 "borrow_rate",
@@ -229,6 +229,8 @@ impl carbon_core::postgres::operations::Upsert for TokenReserveRow {
                 "interacting_timestamp" = EXCLUDED."interacting_timestamp",
                 "interacting_balance" = EXCLUDED."interacting_balance",
                 __slot = EXCLUDED.__slot
+            WHERE EXCLUDED.__slot >= stored.__slot
+                OR EXCLUDED.__slot IS NULL OR stored.__slot IS NULL
             "#,
         )
         .bind(self.mint)
@@ -276,7 +278,7 @@ impl carbon_core::postgres::operations::Delete for TokenReserveRow {
 }
 
 #[async_trait::async_trait]
-impl carbon_core::postgres::operations::LookUp for TokenReserveRow {
+impl carbon_core::postgres::operations::Lookup for TokenReserveRow {
     type Key = carbon_core::postgres::primitives::Pubkey;
 
     async fn lookup(

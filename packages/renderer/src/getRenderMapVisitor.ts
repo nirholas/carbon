@@ -1,32 +1,218 @@
 import {
+    bytesTypeNode,
     camelCase,
     DefinedTypeNode,
     EnumTypeNode,
     getAllAccounts,
     getAllDefinedTypes,
     getAllInstructionsWithSubs,
+    InstructionAccountNode,
+    instructionAccountNode,
     isNode,
+    optionTypeNode,
     pascalCase,
     ProgramNode,
     resolveNestedTypeNode,
     snakeCase,
-    SnakeCaseString,
     structFieldTypeNode,
     structTypeNode,
+    StructTypeNode,
     TypeNode,
 } from '@codama/nodes';
-import { RenderMap } from '@codama/renderers-core';
+import {
+    addToRenderMap,
+    type BaseFragment,
+    createRenderMap,
+    mergeRenderMaps,
+    type RenderMap,
+} from '@codama/renderers-core';
 import { extendVisitor, pipe, staticVisitor, visit } from '@codama/visitors-core';
 
 import { DiscriminatorManifest, getDiscriminatorManifest, getTypeManifestVisitor } from './getTypeManifestVisitor';
 import { getGraphQLTypeManifestVisitor } from './getGraphQLTypeManifestVisitor';
 import { ImportMap } from './ImportMap';
 import { partition, render } from './utils';
-import { isToken2022Program } from './utils/helpers';
-import { getPostgresTypeManifestVisitor, PostgresTypeManifest } from './getPostgresTypeManifestVisitor';
+import { optionalNumberNewtypeFormat, tokenProgramKind } from './utils/helpers';
+import { getPostgresTypeManifestVisitor } from './getPostgresTypeManifestVisitor';
 import { FlattenedGraphQLField, flattenTypeForGraphQL } from './utils/flattenGraphqlFields';
-import { generateDecoderCargoToml } from './cargoTomlGenerator';
+import {
+    generateDecoderCargoToml,
+    generateDecoderReadme,
+    getDecoderPackageName,
+    getReadmeDisplayName,
+    hasPackageMetadata,
+    type PackageMetadata,
+} from './cargoTomlGenerator';
 import { formatDocComments } from './utils/render';
+import { escapeRustKeyword } from './constants/rustKeywords';
+import { PostgresRowMapper, type FlattenedField } from './postgresRowMapper';
+import { checkRequiresBigArray } from './utils/postgresHelpers';
+import { LEGACY_ANCHOR_EVENT_CPI_DISCRIMINATOR, normalizeCodamaEvents, type RenderEvent } from './eventNodes';
+
+const TOKEN_2022_NULLABLE_EXTENSION_FIELDS = new Map([
+    ['transferFeeConfig', new Set(['transferFeeConfigAuthority', 'withdrawWithheldAuthority'])],
+    ['mintCloseAuthority', new Set(['closeAuthority'])],
+    ['confidentialTransferMint', new Set(['authority', 'auditorElgamalPubkey'])],
+    ['interestBearingConfig', new Set(['rateAuthority'])],
+    ['permanentDelegate', new Set(['delegate'])],
+    ['transferHook', new Set(['authority', 'programId'])],
+    ['confidentialTransferFee', new Set(['authority'])],
+    ['metadataPointer', new Set(['authority', 'metadataAddress'])],
+    ['tokenMetadata', new Set(['updateAuthority'])],
+    ['groupPointer', new Set(['authority', 'groupAddress'])],
+    ['tokenGroup', new Set(['updateAuthority'])],
+    ['groupMemberPointer', new Set(['authority', 'memberAddress'])],
+    ['scaledUiAmountConfig', new Set(['authority'])],
+    ['pausableConfig', new Set(['authority'])],
+    ['permissionedBurn', new Set(['authority'])],
+]);
+
+function isOptionalType(node: TypeNode): boolean {
+    return (
+        isNode(node, 'optionTypeNode') ||
+        isNode(node, 'zeroableOptionTypeNode') ||
+        isNode(node, 'remainderOptionTypeNode')
+    );
+}
+
+function preserveToken2022ExtensionNullability(node: DefinedTypeNode): DefinedTypeNode {
+    if (!isNode(node.type, 'enumTypeNode')) {
+        return node;
+    }
+
+    return {
+        ...node,
+        type: {
+            ...node.type,
+            variants: (node.type.variants ?? []).map(variant => {
+                if (!isNode(variant, 'enumStructVariantTypeNode')) {
+                    return variant;
+                }
+
+                const nullableFields =
+                    TOKEN_2022_NULLABLE_EXTENSION_FIELDS.get(camelCase(variant.name)) ?? new Set<string>();
+
+                const makeNullable = (struct: StructTypeNode): StructTypeNode => ({
+                    ...struct,
+                    fields: (struct.fields ?? []).map(field => {
+                        // Extension state comes from spl-token-2022's unpack, not borsh, so a
+                        // tagless option has no byte layout to preserve and keeps a real `Option`.
+                        if (isNode(field.type, 'zeroableOptionTypeNode')) {
+                            return { ...field, type: optionTypeNode(field.type.item) };
+                        }
+                        if (!nullableFields.has(camelCase(field.name)) || isOptionalType(field.type)) {
+                            return field;
+                        }
+
+                        return { ...field, type: optionTypeNode(field.type) };
+                    }),
+                });
+
+                // A variant struct may be wrapped in a size prefix (the TLV length).
+                if (isNode(variant.struct, 'sizePrefixTypeNode') && isNode(variant.struct.type, 'structTypeNode')) {
+                    return { ...variant, struct: { ...variant.struct, type: makeNullable(variant.struct.type) } };
+                }
+                if (isNode(variant.struct, 'structTypeNode')) {
+                    return { ...variant, struct: makeNullable(variant.struct) };
+                }
+                return variant;
+            }),
+        },
+    };
+}
+
+// borsh's derive always reads a one-byte enum tag, so an enum declaring a wider
+// one (bincode's u32, token-2022's u16) would misread every byte after it. Such
+// enums get hand-written impls built from this layout instead.
+function wideEnumTag(node: EnumTypeNode) {
+    const format = resolveNestedTypeNode(node.size).format;
+    if (format !== 'u16' && format !== 'u32' && format !== 'u64') {
+        return undefined;
+    }
+
+    return {
+        format,
+        variants: (node.variants ?? []).map((variant, index) => {
+            const name = pascalCase(variant.name);
+            const tag = variant.discriminator ?? index;
+            if (isNode(variant, 'enumStructVariantTypeNode')) {
+                const fields = resolveNestedTypeNode(variant.struct).fields ?? [];
+                return { name, tag, fields: fields.map(field => escapeRustKeyword(snakeCase(field.name))) };
+            }
+            if (isNode(variant, 'enumTupleVariantTypeNode')) {
+                return { name, tag, arity: (resolveNestedTypeNode(variant.tuple).items ?? []).length };
+            }
+            return { name, tag };
+        }),
+    };
+}
+
+const STAKE_PROGRAM_ID = 'Stake11111111111111111111111111111111111111';
+const CLOCK_SYSVAR = { name: 'clockSysvar', address: 'SysvarC1ock11111111111111111111111111111111' };
+const RENT_SYSVAR = { name: 'rentSysvar', address: 'SysvarRent111111111111111111111111111111111' };
+const STAKE_HISTORY = { name: 'stakeHistory', address: 'SysvarStakeHistory1111111111111111111111111' };
+const STAKE_CONFIG = { name: 'unused', address: 'StakeConfig11111111111111111111111111111111' };
+
+// Stake instructions carried these accounts before interface 5.0 dropped them,
+// keyed by their old position. The program still accepts them and most clients
+// still send them, so each goes back as an optional account that is taken only
+// when the account in that position has its address.
+const STAKE_LEGACY_ACCOUNTS = new Map([
+    ['initialize', [[1, RENT_SYSVAR]]],
+    ['initializeChecked', [[1, RENT_SYSVAR]]],
+    ['authorize', [[1, CLOCK_SYSVAR]]],
+    ['authorizeChecked', [[1, CLOCK_SYSVAR]]],
+    ['authorizeWithSeed', [[2, CLOCK_SYSVAR]]],
+    ['authorizeCheckedWithSeed', [[2, CLOCK_SYSVAR]]],
+    [
+        'delegateStake',
+        [
+            [2, CLOCK_SYSVAR],
+            [3, STAKE_HISTORY],
+            [4, STAKE_CONFIG],
+        ],
+    ],
+    [
+        'withdraw',
+        [
+            [2, CLOCK_SYSVAR],
+            [3, STAKE_HISTORY],
+        ],
+    ],
+    ['deactivate', [[1, CLOCK_SYSVAR]]],
+    [
+        'merge',
+        [
+            [2, CLOCK_SYSVAR],
+            [3, STAKE_HISTORY],
+        ],
+    ],
+] as [string, [number, { name: string; address: string }][]][]);
+
+function withLegacyStakeAccounts(
+    programId: string | undefined,
+    instructionName: string,
+    accounts: InstructionAccountNode[],
+): (InstructionAccountNode & { matchAddress?: string })[] {
+    const legacy = programId === STAKE_PROGRAM_ID ? STAKE_LEGACY_ACCOUNTS.get(instructionName) : undefined;
+    if (!legacy) {
+        return accounts;
+    }
+
+    const withLegacy: (InstructionAccountNode & { matchAddress?: string })[] = [...accounts];
+    for (const [position, { name, address }] of legacy) {
+        withLegacy.splice(position, 0, {
+            ...instructionAccountNode({ name, isWritable: false, isSigner: false, isOptional: true }),
+            matchAddress: address,
+        });
+    }
+    return withLegacy;
+}
+
+// Codama's RenderMap is an immutable map of path to fragment; this keeps call sites passing plain strings.
+function addFile(renderMap: RenderMap<BaseFragment>, path: string, content: string): RenderMap<BaseFragment> {
+    return addToRenderMap(renderMap, path, { content });
+}
 
 export type GetRenderMapOptions = {
     renderParentInstructions?: boolean;
@@ -35,35 +221,40 @@ export type GetRenderMapOptions = {
         name: string;
         discriminator: number[];
     }[];
+    eventCpiDiscriminator?: number[];
     postgresMode?: 'generic' | 'typed';
     withPostgres?: boolean;
     withGraphql?: boolean;
     withSerde?: boolean;
     withBase58?: boolean;
     standalone?: boolean;
-};
-
-type FlattenedField = {
-    column: string;
-    rustPath: string;
-    rowType: string;
-    postgresColumnType: string;
-    expr?: string;
-    reverseExpr?: string;
-    docs: string[];
-    postgresManifest: PostgresTypeManifest;
-    needsBigArray?: boolean;
-    isCopyType?: boolean;
+    workspaceDeps?: boolean;
+    packageMetadata?: PackageMetadata;
+    version?: string;
+    versionName?: string;
 };
 
 export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
     const renderParentInstructions = options.renderParentInstructions ?? false;
+    const hasExplicitAnchorEvents = options.anchorEvents !== undefined;
+    let renderEvents: RenderEvent[] = options.anchorEvents ?? [];
+    let eventCpiDiscriminator = LEGACY_ANCHOR_EVENT_CPI_DISCRIMINATOR;
+    let eventDataOffset =
+        (renderEvents[0]?.discriminator.length ?? 0) > eventCpiDiscriminator.length ? 0 : eventCpiDiscriminator.length;
     let definedTypesMap: Map<string, any> | null = null;
-    const newtypeWrapperTypes = new Set<string>(); // Track which types were converted to newtype wrappers
+    const newtypeWrapperTypes = new Set<string>();
+    const optionalBoolWrapperTypes = new Set<string>(); // single-bool tuples: EOF → false (e.g. pump.fun OptionBool)
     const createTypeManifestVisitor = () =>
         getTypeManifestVisitor(definedTypesMap, newtypeWrapperTypes, options.withBase58 ?? false);
     let typeManifestVisitor = createTypeManifestVisitor();
     const postgresTypeManifestVisitor = getPostgresTypeManifestVisitor();
+
+    const rowMapper = new PostgresRowMapper({
+        getTypeManifestVisitor: () => typeManifestVisitor,
+        postgresTypeManifestVisitor,
+        newtypeWrapperTypes,
+        getDefinedTypesMap: () => definedTypesMap,
+    });
 
     let currentProgram: ProgramNode | null = null;
     // Track which instructions have GraphQL schemas generated
@@ -72,40 +263,8 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
     // Track if any types require serde-big-array
     let requiresSerdeBigArray = false;
 
-    // Helper function to recursively check if a type requires serde-big-array
-    // Checks for: fixed arrays > 32 elements, byte arrays > 32 bytes, and nested types
-    function checkRequiresBigArray(typeNode: TypeNode): boolean {
-        if (isNode(typeNode, 'arrayTypeNode')) {
-            if (isNode(typeNode.count, 'fixedCountNode') && typeNode.count.value > 32) {
-                return true;
-            }
-            return checkRequiresBigArray(typeNode.item);
-        }
-        if (isNode(typeNode, 'fixedSizeTypeNode')) {
-            if (isNode(typeNode.type, 'bytesTypeNode') && typeNode.size > 32) {
-                return true;
-            }
-            return checkRequiresBigArray(typeNode.type);
-        }
-        if (isNode(typeNode, 'structTypeNode')) {
-            return typeNode.fields.some(field => checkRequiresBigArray(field.type));
-        }
-        if (isNode(typeNode, 'enumTypeNode')) {
-            return typeNode.variants.some(variant => {
-                if (variant.kind === 'enumStructVariantTypeNode' && 'fields' in variant) {
-                    return (variant as any).fields.some((field: any) => checkRequiresBigArray(field.type));
-                }
-                return false;
-            });
-        }
-        if (isNode(typeNode, 'optionTypeNode') || isNode(typeNode, 'zeroableOptionTypeNode')) {
-            return checkRequiresBigArray(typeNode.item);
-        }
-        return false;
-    }
-
     return pipe(
-        staticVisitor(() => new RenderMap(), {
+        staticVisitor(() => createRenderMap(), {
             keys: ['rootNode', 'programNode', 'instructionNode', 'accountNode', 'definedTypeNode'],
         }),
         v =>
@@ -117,7 +276,7 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
 
                     if (node.data.kind == 'structTypeNode') {
                         const [discriminatorArguments, regularArguments] = partition(
-                            node.data.fields,
+                            node.data.fields ?? [],
                             arg => arg.name == 'discriminator',
                         );
 
@@ -163,7 +322,7 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                     // Add token-2022 specific imports for accounts that need extension handling
                     // Note: StateWithExtensions is used in accounts/mod.rs, not in individual account files
                     // Extension is only needed for Mint and Token accounts (not Multisig)
-                    if (isToken2022Program(currentProgram)) {
+                    if (tokenProgramKind(currentProgram?.publicKey) === 'token-2022') {
                         const accountNameLower = node.name.toLowerCase();
                         if (accountNameLower === 'mint' || accountNameLower === 'token') {
                             imports.add('spl_token_2022::extension::BaseStateWithExtensions');
@@ -188,7 +347,9 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                             ? getDiscriminatorManifest(discriminators, currentProgram?.name, discriminatorNames)
                             : undefined;
 
-                    const flatFields = flattenType(newNode.data, [], [], new Set());
+                    const flatFields = rowMapper.flattenType(newNode.data, [], [], new Set(), {
+                        remainderAsNewtype: false,
+                    });
                     const postgresImports = new ImportMap()
                         .add('carbon_core::account::AccountMetadata')
                         .add('carbon_core::postgres::metadata::AccountRowMetadata');
@@ -200,13 +361,14 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                     const formattedAccountDocs =
                         newNode.docs && newNode.docs.length > 0 ? formatDocComments(newNode.docs, '') : '';
 
-                    let renderMap = new RenderMap().add(
+                    let renderMap = addFile(
+                        createRenderMap(),
                         `src/accounts/${snakeCase(node.name)}.rs`,
                         render('accountsPage.njk', {
                             account: { ...newNode, formattedDocs: formattedAccountDocs },
                             imports: imports.toString(),
                             program: currentProgram,
-                            originalProgramName: currentProgram?.name,
+                            tokenProgramKind: tokenProgramKind(currentProgram?.publicKey),
                             discriminatorManifest,
                             typeManifest,
                         }),
@@ -214,7 +376,8 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
 
                     // Only generate postgres files if not in generic mode and withPostgres is enabled
                     if (options.postgresMode !== 'generic' && options.withPostgres !== false) {
-                        renderMap.add(
+                        renderMap = addFile(
+                            renderMap,
                             `src/accounts/postgres/${snakeCase(node.name)}_row.rs`,
                             render('postgresRowPage.njk', {
                                 entityDocs: node.docs,
@@ -238,10 +401,11 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                         // GraphQLObject doesn't support empty structs
                         if (graphqlFields.length > 0) {
                             const schemaTemplate =
-                                options.postgresMode === 'generic'
+                                options.postgresMode === 'generic' || options.withPostgres === false
                                     ? 'graphqlSchemaPageGeneric.njk'
                                     : 'graphqlSchemaPage.njk';
-                            renderMap.add(
+                            renderMap = addFile(
+                                renderMap,
                                 `src/accounts/graphql/${snakeCase(node.name)}_schema.rs`,
                                 render(schemaTemplate, {
                                     entityDocs: node.docs,
@@ -258,35 +422,39 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                 },
 
                 visitDefinedType(node) {
-                    const typeManifest = visit(node.type, typeManifestVisitor);
+                    const isToken2022Extension =
+                        tokenProgramKind(currentProgram?.publicKey) === 'token-2022' &&
+                        (node.name === 'Extension' || node.name === 'extension');
+                    const renderedNode = isToken2022Extension ? preserveToken2022ExtensionNullability(node) : node;
+                    const typeManifest = visit(renderedNode.type, typeManifestVisitor);
                     const imports = new ImportMap().mergeWithManifest(typeManifest);
 
                     // Check if this type requires serde-big-array
-                    if (checkRequiresBigArray(node.type)) {
+                    if (checkRequiresBigArray(renderedNode.type)) {
                         requiresSerdeBigArray = true;
                     }
 
                     // Use newtype wrapper instead of type alias to allow BigArray attribute for large arrays
                     let needsNewtypeWrapper = false;
                     let arraySize: number | undefined = undefined;
-                    if (node.type.kind !== 'structTypeNode' && node.type.kind !== 'enumTypeNode') {
+                    if (renderedNode.type.kind !== 'structTypeNode' && renderedNode.type.kind !== 'enumTypeNode') {
                         // Resolve the underlying type to check if it's a large array
                         let resolvedRaw: any = undefined;
-                        if (isNode(node.type, 'fixedSizeTypeNode')) {
-                            resolvedRaw = node.type;
-                        } else if (isNode(node.type, 'arrayTypeNode')) {
-                            resolvedRaw = node.type;
-                        } else if (isNode(node.type, 'definedTypeLinkNode')) {
+                        if (isNode(renderedNode.type, 'fixedSizeTypeNode')) {
+                            resolvedRaw = renderedNode.type;
+                        } else if (isNode(renderedNode.type, 'arrayTypeNode')) {
+                            resolvedRaw = renderedNode.type;
+                        } else if (isNode(renderedNode.type, 'definedTypeLinkNode')) {
                             // For type aliases, resolve through the map or nested resolution
                             if (definedTypesMap) {
-                                const typeName = node.type.name;
+                                const typeName = renderedNode.type.name;
                                 const definedType = definedTypesMap.get(typeName);
                                 if (definedType && definedType.type) {
                                     resolvedRaw = definedType.type;
                                 }
                             }
                             if (!resolvedRaw) {
-                                resolvedRaw = resolveNestedTypeNode(node.type);
+                                resolvedRaw = resolveNestedTypeNode(renderedNode.type);
                             }
                         }
                         if (resolvedRaw) {
@@ -309,44 +477,59 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                         newtypeWrapperTypes.add(node.name);
                     }
 
-                    // Add token-2022 specific imports for Extension type
-                    // Use case-insensitive check to match impl block condition
-                    const isToken2022ForImports = isToken2022Program(currentProgram);
-                    const isExtensionTypeForImports = node.name === 'Extension' || node.name === 'extension';
-                    if (isToken2022ForImports && isExtensionTypeForImports) {
+                    // Single-item bool tuple → custom BorshDeserialize (EOF = false)
+                    let isOptionalBoolWrapper = false;
+                    if (
+                        isNode(renderedNode.type, 'tupleTypeNode') &&
+                        (renderedNode.type.items ?? []).length === 1 &&
+                        isNode((renderedNode.type.items ?? [])[0], 'booleanTypeNode')
+                    ) {
+                        isOptionalBoolWrapper = true;
+                        optionalBoolWrapperTypes.add(node.name);
+                    }
+
+                    // `OptionU64`-style trailing arg: decodes as 0 when absent.
+                    const tupleItems = isNode(renderedNode.type, 'tupleTypeNode')
+                        ? (renderedNode.type.items ?? [])
+                        : [];
+                    const numberFormat = optionalNumberNewtypeFormat(node.name);
+                    const optionalNumberWrapper =
+                        numberFormat &&
+                        tupleItems.length === 1 &&
+                        isNode(tupleItems[0], 'numberTypeNode') &&
+                        tupleItems[0].format === numberFormat
+                            ? { format: numberFormat, size: Number(numberFormat.slice(1)) / 8 }
+                            : undefined;
+
+                    if (isToken2022Extension) {
                         imports.add('spl_token_2022::extension::StateWithExtensions');
                         imports.add('spl_token_2022::extension::BaseStateWithExtensions as _');
                         imports.add('spl_token_2022::extension::ExtensionType');
-                        // solana_zk_sdk is used via full path spl_token_2022::solana_zk_sdk::*, no direct import needed
-                        imports.add('spl_token_2022::solana_zk_sdk::encryption::elgamal::ElGamalPubkey');
-                        imports.add('spl_token_2022::solana_zk_sdk::encryption::pod::elgamal::PodElGamalPubkey');
                         imports.add('spl_pod::primitives::PodI64');
                         imports.add('spl_type_length_value::variable_len_pack::VariableLenPack');
                         // bytemuck is used via full path spl_pod::bytemuck::*, no direct import needed
                     }
 
                     let typeContent = render('typesPage.njk', {
-                        definedType: node,
+                        definedType: renderedNode,
                         imports: imports.toString(),
                         typeManifest,
                         needsNewtypeWrapper,
+                        isOptionalBoolWrapper,
+                        optionalNumberWrapper,
+                        enumTag: isNode(renderedNode.type, 'enumTypeNode') ? wideEnumTag(renderedNode.type) : undefined,
                         arraySize,
                         program: currentProgram,
-                        originalProgramName: currentProgram?.name,
                     });
 
-                    // Add Extension impl block for token-2022
-                    // Check both program name and node name (case-insensitive for node name)
-                    const isToken2022 = isToken2022Program(currentProgram);
-                    const isExtensionType = node.name === 'Extension' || node.name === 'extension';
-                    if (isToken2022 && isExtensionType) {
+                    if (isToken2022Extension) {
                         const extensionImpl = render('extensionImpl.njk', {});
                         typeContent += '\n\n' + extensionImpl;
                     }
 
-                    let renderMap = new RenderMap().add(`src/types/${snakeCase(node.name)}.rs`, typeContent);
+                    let renderMap = addFile(createRenderMap(), `src/types/${snakeCase(node.name)}.rs`, typeContent);
 
-                    for (let event of options.anchorEvents ?? []) {
+                    for (let event of renderEvents) {
                         if (camelCase(event.name) == node.name) {
                             let discriminatorManifest: DiscriminatorManifest = {
                                 bytes: `[${event.discriminator.join(', ')}]`,
@@ -360,7 +543,8 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
         }`,
                             };
 
-                            renderMap.add(
+                            renderMap = addFile(
+                                renderMap,
                                 `src/events/${snakeCase(node.name)}.rs`,
                                 render('eventsPage.njk', {
                                     event: node,
@@ -375,14 +559,15 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                     // GraphQL generation for structs and enums - if withGraphql is enabled
                     if (options.withGraphql !== false) {
                         if (node.type.kind === 'structTypeNode') {
-                            if (node.type.fields.length > 0) {
+                            if ((node.type.fields ?? []).length > 0) {
                                 const graphqlFields = flattenTypeForGraphQL(node.type, [], [], new Set());
                                 const graphqlImports = new ImportMap().add('juniper::GraphQLObject');
                                 graphqlFields.forEach((f: FlattenedGraphQLField) => {
                                     graphqlImports.mergeWith(f.graphqlManifest.imports);
                                 });
 
-                                renderMap.add(
+                                renderMap = addFile(
+                                    renderMap,
                                     `src/types/graphql/${snakeCase(node.name)}_schema.rs`,
                                     render('graphqlTypeSchemaPage.njk', {
                                         entityDocs: node.docs,
@@ -396,7 +581,8 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                                 const emptyStructImports = new ImportMap().add(
                                     'carbon_core::graphql::primitives::Json',
                                 );
-                                renderMap.add(
+                                renderMap = addFile(
+                                    renderMap,
                                     `src/types/graphql/${snakeCase(node.name)}_schema.rs`,
                                     render('graphqlEmptyStructSchemaPage.njk', {
                                         entityDocs: node.docs,
@@ -406,7 +592,9 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                                 );
                             }
                         } else if (node.type.kind === 'enumTypeNode') {
-                            const isFieldless = node.type.variants.every(v => v.kind === 'enumEmptyVariantTypeNode');
+                            const isFieldless = (node.type.variants ?? []).every(
+                                v => v.kind === 'enumEmptyVariantTypeNode',
+                            );
                             const imports = new ImportMap();
                             if (isFieldless) {
                                 imports.add('juniper::GraphQLEnum');
@@ -414,14 +602,15 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                                 imports.add('serde_json');
                                 imports.add('carbon_core::graphql::primitives::Json');
                             }
-                            renderMap.add(
+                            renderMap = addFile(
+                                renderMap,
                                 `src/types/graphql/${snakeCase(node.name)}_schema.rs`,
                                 render('graphqlEnumSchemaPage.njk', {
                                     entityDocs: node.docs,
                                     entityName: node.name,
                                     imports: imports.toString(),
                                     isFieldless,
-                                    variants: node.type.variants.map(v => ({
+                                    variants: (node.type.variants ?? []).map(v => ({
                                         name: v.name,
                                         docs: [],
                                     })),
@@ -433,7 +622,8 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                             const imports = graphqlManifest.imports.toString();
                             const importSection = imports ? `${imports}\n\n` : '';
 
-                            renderMap.add(
+                            renderMap = addFile(
+                                renderMap,
                                 `src/types/graphql/${snakeCase(node.name)}_schema.rs`,
                                 `${importSection}pub type ${pascalCase(node.name)}GraphQL = ${graphqlManifest.graphqlType};\n`,
                             );
@@ -468,12 +658,31 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                         }
                     }
 
-                    const [discriminatorArguments, regularArguments] = partition(node.arguments, arg =>
+                    const [discriminatorArguments, partitionedArguments] = partition(node.arguments ?? [], arg =>
                         discriminatorFieldNames.has(arg.name),
                     );
 
+                    // An unprefixed trailing string/bytes (SPL Memo) takes the rest of the data.
+                    const lastArgument = partitionedArguments[partitionedArguments.length - 1];
+                    const hasRemainderArgument =
+                        !!lastArgument &&
+                        (isNode(lastArgument.type, 'stringTypeNode') || isNode(lastArgument.type, 'bytesTypeNode'));
+                    const regularArguments = hasRemainderArgument
+                        ? [...partitionedArguments.slice(0, -1), { ...lastArgument, type: bytesTypeNode() }]
+                        : partitionedArguments;
+
                     const argumentTypes = regularArguments.map(arg => {
-                        const manifest = visit(arg.type, typeManifestVisitor);
+                        let manifest = visit(arg.type, typeManifestVisitor);
+                        // A trailing list with no count (token's `batch`) is read until the data
+                        // runs out; borsh's own `Vec` prefix is a u32 count.
+                        if (isNode(arg.type, 'arrayTypeNode') && isNode(arg.type.count, 'remainderCountNode')) {
+                            manifest = {
+                                ...manifest,
+                                imports: manifest.imports.add('carbon_core::deserialize::RemainderVec'),
+                                type: manifest.type.replace(/^Vec</, 'RemainderVec<'),
+                                borshType: manifest.borshType.replace(/^Vec</, 'RemainderVec<'),
+                            };
+                        }
                         imports.mergeWithManifest(manifest);
 
                         // Newtype wrapper handles serialization itself, so don't apply BigArray
@@ -524,7 +733,11 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                     const uniqueAccounts = [];
                     const seenFieldNames = new Set();
 
-                    for (const account of newNode.accounts) {
+                    for (const account of withLegacyStakeAccounts(
+                        currentProgram?.publicKey,
+                        node.name,
+                        newNode.accounts ?? [],
+                    )) {
                         const fieldName = snakeCase(account.name);
                         if (!seenFieldNames.has(fieldName)) {
                             seenFieldNames.add(fieldName);
@@ -544,7 +757,7 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                     );
 
                     // Postgres generation
-                    const flatFields = flattenType(
+                    const flatFields = rowMapper.flattenType(
                         structTypeNode(
                             newNode.arguments.map(a =>
                                 structFieldTypeNode({
@@ -556,6 +769,7 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                         [],
                         [],
                         new Set(),
+                        { remainderAsNewtype: true },
                     );
                     const postgresImports = new ImportMap()
                         .add('carbon_core::instruction::InstructionMetadata')
@@ -564,10 +778,12 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                         postgresImports.mergeWith(f.postgresManifest.imports);
                     });
 
-                    let renderMap = new RenderMap().add(
+                    let renderMap = addFile(
+                        createRenderMap(),
                         `src/instructions/${snakeCase(node.name)}.rs`,
                         render('instructionsPage.njk', {
                             argumentTypes,
+                            hasRemainderArgument,
                             imports: imports.toString(),
                             instruction: instructionWithUniqueAccounts,
                             discriminatorManifest,
@@ -578,7 +794,8 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
 
                     // Only generate postgres files if not in generic mode and withPostgres is enabled
                     if (options.postgresMode !== 'generic' && options.withPostgres !== false) {
-                        renderMap.add(
+                        renderMap = addFile(
+                            renderMap,
                             `src/instructions/postgres/${snakeCase(node.name)}_row.rs`,
                             render('postgresRowPage.njk', {
                                 entityDocs: node.docs,
@@ -616,10 +833,11 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                         // Instructions without arguments will only have instruction_metadata field
                         instructionsWithGraphQLSchemas.add(node.name);
                         const schemaTemplate =
-                            options.postgresMode === 'generic'
+                            options.postgresMode === 'generic' || options.withPostgres === false
                                 ? 'graphqlSchemaPageGeneric.njk'
                                 : 'graphqlSchemaPage.njk';
-                        renderMap.add(
+                        renderMap = addFile(
+                            renderMap,
                             `src/instructions/graphql/${snakeCase(node.name)}_schema.rs`,
                             render(schemaTemplate, {
                                 entityDocs: node.docs,
@@ -636,22 +854,32 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
 
                 visitProgram(node, { self }) {
                     currentProgram = node;
-                    const renderMap = new RenderMap()
-                        .mergeWith(...node.accounts.map(account => visit(account, self)))
-                        .mergeWith(...node.definedTypes.map(type => visit(type, self)))
-                        .mergeWith(
-                            ...getAllInstructionsWithSubs(node, {
-                                leavesOnly: !renderParentInstructions,
-                            }).map(ix => visit(ix, self)),
-                        );
+                    const renderMap = mergeRenderMaps([
+                        ...(node.accounts ?? []).map(account => visit(account, self)),
+                        ...(node.definedTypes ?? []).map(type => visit(type, self)),
+                        ...getAllInstructionsWithSubs(node, {
+                            leavesOnly: !renderParentInstructions,
+                        }).map(ix => visit(ix, self)),
+                    ]);
 
                     currentProgram = null;
                     return renderMap;
                 },
 
                 visitRoot(node, { self }) {
+                    let renderRoot = node;
+                    const normalizedEvents = hasExplicitAnchorEvents
+                        ? null
+                        : normalizeCodamaEvents(node, { eventCpiDiscriminator: options.eventCpiDiscriminator });
+                    if (normalizedEvents !== null) {
+                        renderRoot = normalizedEvents.root;
+                        renderEvents = normalizedEvents.events;
+                        eventCpiDiscriminator = normalizedEvents.cpiDiscriminator;
+                        eventDataOffset = normalizedEvents.eventDataOffset;
+                    }
+
                     // Only use the main program, ignore additionalPrograms
-                    const program = node.program;
+                    const program = renderRoot.program;
 
                     if (!program) {
                         throw new Error('No program found in IDL');
@@ -659,7 +887,7 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
 
                     // Build a map of defined types for type resolution
                     definedTypesMap = new Map();
-                    const allDefinedTypes = getAllDefinedTypes(node);
+                    const allDefinedTypes = getAllDefinedTypes(renderRoot);
                     for (const definedType of allDefinedTypes) {
                         definedTypesMap.set(definedType.name, definedType);
                     }
@@ -668,8 +896,8 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
 
                     // Override program.name with packageName if provided (for custom decoder names)
                     // Keep original format - template filter will handle PascalCase conversion
-                    const originalProgramName = program.name || '';
-                    const programName = options.packageName || originalProgramName || 'decoder';
+                    const programName = options.packageName || program.name || 'decoder';
+                    const tokenKind = tokenProgramKind(program.publicKey);
 
                     const programWithCustomName = {
                         ...program,
@@ -680,14 +908,14 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                     const programRenderMap = visit(program, self);
 
                     // Use getAll* functions but they will only process the main program
-                    const accountsToExport = getAllAccounts(node);
+                    const accountsToExport = getAllAccounts(renderRoot);
                     const instructionsToExport = getAllInstructionsWithSubs(program, {
                         leavesOnly: !renderParentInstructions,
                     });
                     const definedTypesToExport = allDefinedTypes;
 
                     // Compute hasGraphQLFields: whether any GraphQL query fields will be generated
-                    const hasAnchorEvents = (options.anchorEvents?.length ?? 0) > 0;
+                    const hasAnchorEvents = renderEvents.length > 0;
                     const hasGraphQLFields = (() => {
                         if (hasAnchorEvents) return true;
                         if (options.postgresMode === 'generic') {
@@ -697,7 +925,7 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                             // Typed mode: accounts with structTypeNode and fields, or any instructions exist
                             return (
                                 accountsToExport.some(
-                                    acc => acc.data.kind === 'structTypeNode' && acc.data.fields.length > 0,
+                                    acc => acc.data.kind === 'structTypeNode' && (acc.data.fields ?? []).length > 0,
                                 ) || instructionsToExport.length > 0
                             );
                         }
@@ -708,12 +936,14 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                         definedTypesToExport,
                         instructionsToExport,
                         program: programWithCustomName,
-                        root: node,
+                        root: renderRoot,
                         packageName: options.packageName,
-                        originalProgramName: originalProgramName, // Keep original program name for token-2022 checks
+                        tokenProgramKind: tokenKind,
                         hasAnchorEvents,
                         hasGraphQLFields,
-                        events: options.anchorEvents ?? [],
+                        events: renderEvents,
+                        eventCpiDiscriminator,
+                        eventDataOffset,
                         postgresMode: options.postgresMode || 'typed',
                         withPostgres: options.withPostgres !== false,
                         withGraphQL: options.withGraphql !== false,
@@ -721,7 +951,7 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                         withBase58: options.withBase58 ?? false,
                     };
 
-                    const map = new RenderMap();
+                    let map: RenderMap<BaseFragment> = createRenderMap();
 
                     // Generate mod files
                     // Build mod-level imports via ImportMap
@@ -729,26 +959,27 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                         .add('crate::PROGRAM_ID')
                         .add(`crate::${pascalCase(programName)}Decoder`);
 
-                    // Add token-2022 specific imports for StateWithExtensions unpacking
-                    if (isToken2022Program(program, originalProgramName)) {
+                    if (tokenKind) {
                         accountsModImports.add('solana_program_pack::Pack');
                         // StateWithExtensions is used directly in unpack() calls, no import needed
                     }
 
-                    map.add(
+                    map = addFile(
+                        map,
                         'src/accounts/mod.rs',
                         render('accountsMod.njk', { ...ctx, imports: accountsModImports.toString() }),
                     );
                     if (options.postgresMode !== 'generic' && options.withPostgres !== false) {
-                        map.add('src/accounts/postgres/mod.rs', render('accountsPostgresMod.njk', ctx));
+                        map = addFile(map, 'src/accounts/postgres/mod.rs', render('accountsPostgresMod.njk', ctx));
                     }
                     if (options.withGraphql !== false) {
                         const accountsGraphqlTemplate =
-                            options.postgresMode === 'generic'
+                            options.postgresMode === 'generic' || options.withPostgres === false
                                 ? 'accountsGraphqlModGeneric.njk'
                                 : 'accountsGraphqlMod.njk';
                         const accountsGraphqlImports = new ImportMap().add('juniper::GraphQLObject');
-                        map.add(
+                        map = addFile(
+                            map,
                             'src/accounts/graphql/mod.rs',
                             render(accountsGraphqlTemplate, { ...ctx, imports: accountsGraphqlImports.toString() }),
                         );
@@ -757,16 +988,21 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                         const instructionsModImports = new ImportMap()
                             .add('crate::PROGRAM_ID')
                             .add(`crate::${pascalCase(programName)}Decoder`);
-                        map.add(
+                        map = addFile(
+                            map,
                             'src/instructions/mod.rs',
                             render('instructionsMod.njk', { ...ctx, imports: instructionsModImports.toString() }),
                         );
                         if (options.postgresMode !== 'generic' && options.withPostgres !== false) {
-                            map.add('src/instructions/postgres/mod.rs', render('instructionsPostgresMod.njk', ctx));
+                            map = addFile(
+                                map,
+                                'src/instructions/postgres/mod.rs',
+                                render('instructionsPostgresMod.njk', ctx),
+                            );
                         }
                         if (options.withGraphql !== false) {
                             const instructionsGraphqlTemplate =
-                                options.postgresMode === 'generic'
+                                options.postgresMode === 'generic' || options.withPostgres === false
                                     ? 'instructionsGraphqlModGeneric.njk'
                                     : 'instructionsGraphqlMod.njk';
                             const instructionsGraphqlImports = new ImportMap().add('juniper::GraphQLObject');
@@ -774,7 +1010,8 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                             const instructionsWithSchemas = instructionsToExport.filter(inst =>
                                 instructionsWithGraphQLSchemas.has(inst.name),
                             );
-                            map.add(
+                            map = addFile(
+                                map,
                                 'src/instructions/graphql/mod.rs',
                                 render(instructionsGraphqlTemplate, {
                                     ...ctx,
@@ -785,11 +1022,12 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                         }
                     }
 
-                    if (options.anchorEvents?.length ?? 0 > 0) {
+                    if (renderEvents.length > 0) {
                         const eventInstructionImports = new ImportMap()
                             .add('carbon_core::borsh')
                             .add('carbon_core::deserialize::ArrangeAccounts');
-                        map.add(
+                        map = addFile(
+                            map,
                             'src/instructions/cpi_event.rs',
                             render('eventInstructionPage.njk', { ...ctx, imports: eventInstructionImports.toString() }),
                         );
@@ -798,7 +1036,8 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                                 .add('carbon_core::postgres::metadata::InstructionRowMetadata')
                                 .add('carbon_core::instruction::InstructionMetadata')
                                 .add('super::super::cpi_event::CpiEvent');
-                            map.add(
+                            map = addFile(
+                                map,
                                 'src/instructions/postgres/cpi_event_row.rs',
                                 render('eventInstructionRowPage.njk', {
                                     ...ctx,
@@ -808,24 +1047,25 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                         }
                         if (options.withGraphql !== false) {
                             const cpiEventSchemaTemplate =
-                                options.postgresMode === 'generic'
+                                options.postgresMode === 'generic' || options.withPostgres === false
                                     ? 'eventInstructionGraphqlSchemaPageGeneric.njk'
                                     : 'eventInstructionGraphqlSchemaPage.njk';
                             const cpiEventSchemaImports = new ImportMap()
                                 .add('juniper::GraphQLObject')
                                 .add('serde_json');
-                            map.add(
+                            map = addFile(
+                                map,
                                 'src/instructions/graphql/cpi_event_schema.rs',
                                 render(cpiEventSchemaTemplate, { ...ctx, imports: cpiEventSchemaImports.toString() }),
                             );
                         }
-                        map.add('src/events/mod.rs', render('eventsMod.njk', ctx));
+                        map = addFile(map, 'src/events/mod.rs', render('eventsMod.njk', ctx));
                     }
 
                     if (definedTypesToExport.length > 0) {
-                        map.add('src/types/mod.rs', render('typesMod.njk', ctx));
+                        map = addFile(map, 'src/types/mod.rs', render('typesMod.njk', ctx));
                         if (options.withGraphql !== false) {
-                            map.add('src/types/graphql/mod.rs', render('typesGraphqlMod.njk', ctx));
+                            map = addFile(map, 'src/types/graphql/mod.rs', render('typesGraphqlMod.njk', ctx));
                         }
                     }
 
@@ -838,25 +1078,31 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
 
                         // Check if there are actually any GraphQL fields to generate
                         const hasAccountsWithFields =
-                            options.postgresMode === 'generic'
+                            options.postgresMode === 'generic' || options.withPostgres === false
                                 ? accountsToExport.length > 0
                                 : accountsToExport.some(
-                                      acc => acc.data.kind === 'structTypeNode' && acc.data.fields.length > 0,
+                                      acc => acc.data.kind === 'structTypeNode' && (acc.data.fields ?? []).length > 0,
                                   );
                         const hasActualGraphQLFields =
                             hasAnchorEvents || hasAccountsWithFields || instructionsWithSchemas.length > 0;
 
-                        map.add('src/graphql/mod.rs', render('graphqlRootMod.njk', { ...ctx, hasActualGraphQLFields }));
-                        map.add('src/graphql/context.rs', render('graphqlContextPage.njk', ctx));
+                        map = addFile(
+                            map,
+                            'src/graphql/mod.rs',
+                            render('graphqlRootMod.njk', { ...ctx, hasActualGraphQLFields }),
+                        );
+                        map = addFile(map, 'src/graphql/context.rs', render('graphqlContextPage.njk', ctx));
 
                         // Only generate query.rs if there are GraphQL fields to expose
                         if (hasActualGraphQLFields) {
-                            // Use different query template based on postgres mode
-                            if (options.postgresMode === 'generic') {
+                            // Use generic query template when postgres mode is generic or when postgres is disabled
+                            // (typed template needs per-instruction/account postgres rows which are only generated with postgres)
+                            if (options.postgresMode === 'generic' || options.withPostgres === false) {
                                 const graphqlQueryGenericImports = new ImportMap().add(
                                     'juniper::{graphql_object, FieldResult}',
                                 );
-                                map.add(
+                                map = addFile(
+                                    map,
                                     'src/graphql/query.rs',
                                     render('graphqlQueryPageGeneric.njk', {
                                         ...ctx,
@@ -873,7 +1119,8 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                                 if (hasAccountsWithFields) {
                                     graphqlQueryImports.add('std::str::FromStr');
                                 }
-                                map.add(
+                                map = addFile(
+                                    map,
                                     'src/graphql/query.rs',
                                     render('graphqlQueryPage.njk', {
                                         ...ctx,
@@ -886,652 +1133,48 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                         }
                     }
 
-                    map.add('src/lib.rs', render('lib.njk', ctx));
+                    map = addFile(map, 'src/lib.rs', render('lib.njk', ctx));
 
                     const cargoToml = generateDecoderCargoToml({
                         packageName: options.packageName,
                         programName: programName,
-                        originalProgramName: originalProgramName, // Pass original program name for token-2022 checks
+                        tokenProgramKind: tokenKind,
+                        version: options.version,
+                        versionName: options.versionName,
                         withPostgres: options.withPostgres !== false,
                         withGraphQL: options.withGraphql !== false,
                         withSerde: options.withSerde ?? false,
                         withBase58: options.withBase58 ?? false,
                         withSerdeBigArray: requiresSerdeBigArray,
                         standalone: options.standalone !== false,
+                        workspaceDeps: options.workspaceDeps,
+                        packageMetadata: options.packageMetadata,
                     });
-                    map.add('Cargo.toml', cargoToml);
+                    map = addFile(map, 'Cargo.toml', cargoToml);
 
-                    return map.mergeWith(programRenderMap);
+                    if (hasPackageMetadata(options.packageMetadata)) {
+                        const readmeDisplayName = getReadmeDisplayName(
+                            options.packageName,
+                            programName,
+                            options.packageMetadata,
+                        );
+                        // Same rule as generateDecoderCargoToml: workspace deps mean the crate lives in the Carbon repo.
+                        const inCarbonWorkspace =
+                            options.workspaceDeps !== undefined ? options.workspaceDeps : options.standalone === false;
+                        map = addFile(
+                            map,
+                            'README.md',
+                            generateDecoderReadme({
+                                displayName: readmeDisplayName,
+                                crateName: getDecoderPackageName(options.packageName, programName, options.versionName),
+                                programId: programWithCustomName.publicKey,
+                                inCarbonWorkspace,
+                            }),
+                        );
+                    }
+
+                    return mergeRenderMaps([map, programRenderMap]);
                 },
             }),
     );
-
-    function isPostgresPrimitiveType(type: string): boolean {
-        return (
-            type.includes('U8') ||
-            type.includes('U16') ||
-            type.includes('U32') ||
-            type.includes('U64') ||
-            type.includes('U128') ||
-            type.includes('I128')
-        );
-    }
-
-    // Determines if a Rust type is Copy based on its string representation.
-    function isCopyType(rowType: string): boolean {
-        const trimmed = rowType.trim();
-
-        const copyPrimitives = [
-            'bool',
-            'i8',
-            'i16',
-            'i32',
-            'i64',
-            'f32',
-            'f64',
-            'carbon_core::postgres::primitives::Pubkey',
-            'Pubkey', // May be used without full path
-            'carbon_core::postgres::primitives::U8',
-            'U8',
-            'carbon_core::postgres::primitives::U16',
-            'U16',
-            'carbon_core::postgres::primitives::U32',
-            'U32',
-        ];
-
-        if (trimmed.startsWith('Option<')) {
-            const innerMatch = trimmed.match(/^Option<(.+)>$/);
-            if (innerMatch) {
-                const innerType = innerMatch[1].trim();
-                return isCopyType(innerType);
-            }
-        }
-
-        // Json<T> implements Copy if T implements Copy
-        const jsonMatch = trimmed.match(/(?:sqlx::types::)?Json<(.+)>/);
-        if (jsonMatch) {
-            const innerType = jsonMatch[1].trim();
-            const unwrappedType = innerType.replace(/^Option<(.+)>$/, '$1');
-            const lowerType = unwrappedType.toLowerCase();
-            if (lowerType === 'bool' || lowerType.endsWith('bool') || lowerType.includes('::bool')) {
-                return true;
-            }
-            return isCopyType(unwrappedType);
-        }
-
-        if (copyPrimitives.includes(trimmed)) {
-            return true;
-        }
-
-        return false;
-    }
-
-    function flattenType(
-        typeNode: TypeNode,
-        prefix: string[],
-        docsPrefix: string[],
-        seen: Set<string>,
-        opts: { inOption?: boolean } = {},
-    ): FlattenedField[] {
-        const out: FlattenedField[] = [];
-
-        const { inOption } = opts;
-
-        const makeName = (nameParts: string[]) => {
-            let col = snakeCase(nameParts.join('_'));
-            if (seen.has(col)) {
-                let i = 1;
-                while (seen.has(`${col}_${i}`)) i++;
-                col = `${col}_${i}` as SnakeCaseString;
-            }
-            seen.add(col);
-            return col;
-        };
-
-        const flattenOptionType = (typeNode: TypeNode, prefix: string[], docsPrefix: string[]): FlattenedField[] => {
-            const column = makeName(prefix);
-            const itemType = isNode(typeNode, 'optionTypeNode')
-                ? typeNode.item
-                : isNode(typeNode, 'zeroableOptionTypeNode')
-                  ? typeNode.item
-                  : (typeNode as any).item; // remainderOptionTypeNode
-            const manifest = visit(itemType, postgresTypeManifestVisitor) as PostgresTypeManifest;
-            const isJson = (manifest.postgresColumnType || '').toUpperCase().startsWith('JSONB');
-
-            const rowType = isJson
-                ? manifest.sqlxType.includes('Json<')
-                    ? `Option<${manifest.sqlxType}>`
-                    : `Option<sqlx::types::Json<${manifest.sqlxType}>>`
-                : `Option<${manifest.sqlxType}>`;
-
-            const innerRustManifest = visit(itemType, typeManifestVisitor);
-            // Pubkey always needs conversion
-            const needsConversion = isNode(itemType, 'publicKeyTypeNode')
-                ? true
-                : !typesMatch(manifest.sqlxType, innerRustManifest.type);
-
-            const sourceField = `source.${prefix.join('.')}`;
-            const sourceColumn = `source.${column}`;
-
-            const expr = isJson
-                ? manifest.sqlxType.includes('Json<')
-                    ? needsConversion
-                        ? `${sourceField}.map(|value| value.into())`
-                        : sourceField
-                    : needsConversion
-                      ? `${sourceField}.map(|value| sqlx::types::Json(value.into()))`
-                      : `${sourceField}.map(sqlx::types::Json)`
-                : needsConversion
-                  ? `${sourceField}.map(|value| value.into())`
-                  : sourceField;
-
-            const reverseExpr = isJson
-                ? `${sourceColumn}.map(|value| value.0)`
-                : buildReverseOptionType(typeNode, sourceColumn, manifest);
-
-            return [
-                {
-                    column,
-                    rustPath: prefix.join('.'),
-                    rowType,
-                    postgresColumnType: `${manifest.postgresColumnType}`,
-                    docs: docsPrefix,
-                    postgresManifest: manifest,
-                    expr,
-                    reverseExpr,
-                    isCopyType: isCopyType(rowType),
-                },
-            ];
-        };
-
-        if (isNode(typeNode, 'structTypeNode')) {
-            for (const field of typeNode.fields) {
-                out.push(...flattenType(field.type, [...prefix, snakeCase(field.name)], [], seen, { inOption }));
-            }
-            return out;
-        }
-
-        if (isNode(typeNode, 'optionTypeNode')) {
-            return flattenOptionType(typeNode, prefix, docsPrefix);
-        }
-
-        // Handle zeroableOptionTypeNode, remainderOptionTypeNode - same as optionTypeNode
-        if (isNode(typeNode, 'zeroableOptionTypeNode') || isNode(typeNode, 'remainderOptionTypeNode')) {
-            return flattenOptionType(typeNode, prefix, docsPrefix);
-        }
-
-        // Handle hiddenPrefixTypeNode - unwrap and process inner type
-        if (isNode(typeNode, 'hiddenPrefixTypeNode')) {
-            return flattenType(typeNode.type, prefix, docsPrefix, seen, opts);
-        }
-
-        if (isNode(typeNode, 'definedTypeLinkNode')) {
-            const column = makeName(prefix);
-            const manifest = visit(typeNode, postgresTypeManifestVisitor) as PostgresTypeManifest;
-            const isJson = (manifest.postgresColumnType || '').toUpperCase().startsWith('JSONB');
-            const typeManifest = visit(typeNode, typeManifestVisitor);
-            const originalTypeName = typeManifest.type;
-
-            const rowType = isJson ? `sqlx::types::Json<${manifest.sqlxType}>` : `${manifest.sqlxType}`;
-
-            // Check if Postgres type matches original type (no conversion needed)
-            const needsConversion = manifest.sqlxType !== originalTypeName;
-            const sourceField = `source.${prefix.join('.')}`;
-            const expr = isJson
-                ? `sqlx::types::Json(${needsConversion ? `${sourceField}.into()` : sourceField})`
-                : needsConversion
-                  ? `${sourceField}.into()`
-                  : sourceField;
-
-            // For reverse conversion, check if types match
-            const sourceColumn = `source.${column}`;
-            const reverseExpr = isJson
-                ? `${sourceColumn}.0`
-                : needsConversion
-                  ? `${sourceColumn}.into()`
-                  : sourceColumn;
-
-            // Check if this defined type alias resolves to a large fixed-size array that needs BigArray
-            // But skip if it's a newtype wrapper (which handles serialization itself)
-            let needsBigArray = false;
-            // If this type was converted to a newtype wrapper, don't apply BigArray attribute
-            if (!newtypeWrapperTypes.has(typeNode.name)) {
-                // Resolve to check if underlying type is a large array
-                let resolvedRaw: any = undefined;
-                if (definedTypesMap) {
-                    const definedType = definedTypesMap.get(typeNode.name);
-                    if (definedType && definedType.type) {
-                        resolvedRaw = definedType.type;
-                    }
-                }
-                if (!resolvedRaw) {
-                    resolvedRaw = resolveNestedTypeNode(typeNode);
-                }
-                if (resolvedRaw) {
-                    const resolved = resolvedRaw as TypeNode;
-                    if (
-                        isNode(resolved, 'fixedSizeTypeNode') &&
-                        isNode(resolved.type, 'bytesTypeNode') &&
-                        resolved.size > 32
-                    ) {
-                        needsBigArray = true;
-                    } else if (
-                        isNode(resolved, 'arrayTypeNode') &&
-                        isNode(resolved.count, 'fixedCountNode') &&
-                        resolved.count.value > 32
-                    ) {
-                        needsBigArray = true;
-                    }
-                }
-            }
-
-            out.push({
-                column,
-                rustPath: prefix.join('.'),
-                rowType,
-                postgresColumnType: `${manifest.postgresColumnType} NOT NULL`,
-                docs: docsPrefix,
-                postgresManifest: manifest,
-                expr,
-                reverseExpr,
-                needsBigArray,
-                isCopyType: isCopyType(rowType),
-            });
-            return out;
-        }
-
-        const manifest = visit(typeNode, postgresTypeManifestVisitor) as PostgresTypeManifest;
-        const column = makeName(prefix);
-
-        const field: FlattenedField = {
-            column,
-            rustPath: prefix.join('.'),
-            rowType: manifest.sqlxType,
-            postgresColumnType: `${manifest.postgresColumnType} NOT NULL`,
-            docs: docsPrefix,
-            postgresManifest: manifest,
-            isCopyType: isCopyType(manifest.sqlxType),
-        };
-
-        field.expr = buildExpression(typeNode, `source.${field.rustPath}`);
-        field.reverseExpr = buildReverse(typeNode, `source.${field.rustPath}`);
-
-        out.push(field);
-
-        return out;
-    }
-
-    function buildExpression(typeNode: TypeNode, prefix: string): string {
-        if (isNode(typeNode, 'arrayTypeNode')) {
-            if (
-                isNode(typeNode.item, 'numberTypeNode') ||
-                isNode(typeNode.item, 'booleanTypeNode') ||
-                isNode(typeNode.item, 'bytesTypeNode') ||
-                isNode(typeNode.item, 'stringTypeNode') ||
-                isNode(typeNode.item, 'publicKeyTypeNode')
-            ) {
-                if (isNode(typeNode.item, 'publicKeyTypeNode')) {
-                    return `${prefix}.into_iter().map(|element| element.into()).collect()`;
-                }
-
-                const postgresManifest = visit(typeNode.item, postgresTypeManifestVisitor) as PostgresTypeManifest;
-                const rustManifest = visit(typeNode.item, typeManifestVisitor);
-                const postgresType = postgresManifest.sqlxType;
-                const rustType = rustManifest.type;
-                const isPostgresWrapper = isPostgresPrimitiveType(postgresType);
-
-                if (postgresType === rustType && !isPostgresWrapper) {
-                    return `${prefix}.to_vec()`;
-                }
-                return `${prefix}.into_iter().map(|element| element.into()).collect()`;
-            } else {
-                const innerExpr = buildExpression(typeNode.item, `element`);
-                if (innerExpr === 'element') {
-                    return `sqlx::types::Json(${prefix}.to_vec())`;
-                }
-                return `sqlx::types::Json(${prefix}.into_iter().map(|element| ${innerExpr}).collect())`;
-            }
-        } else if (isNode(typeNode, 'fixedSizeTypeNode')) {
-            if (isNode(typeNode.type, 'bytesTypeNode')) {
-                return `${prefix}.to_vec()`;
-            }
-            return buildExpression(typeNode.type, prefix);
-        } else if (
-            isNode(typeNode, 'optionTypeNode') ||
-            isNode(typeNode, 'zeroableOptionTypeNode') ||
-            isNode(typeNode, 'remainderOptionTypeNode')
-        ) {
-            return `${prefix}.map(|value| ${buildExpression(typeNode.item, `value`)})`;
-        } else if (isNode(typeNode, 'hiddenPrefixTypeNode')) {
-            return buildExpression(typeNode.type, prefix);
-        } else if (isNode(typeNode, 'tupleTypeNode')) {
-            if (typeNode.items.length === 1) {
-                return `${buildExpression(typeNode.items[0], `${prefix}`)}`;
-            }
-            return `(${typeNode.items.map((item, i) => buildExpression(item, `${prefix}.${i}`)).join(', ')})`;
-        } else if (isNode(typeNode, 'publicKeyTypeNode')) {
-            // Pubkey from Rust needs conversion to Postgres Pubkey (solana_pubkey::Pubkey)
-            return `${prefix}.into()`;
-        } else if (isNode(typeNode, 'booleanTypeNode') || isNode(typeNode, 'stringTypeNode')) {
-            return prefix;
-        } else {
-            try {
-                const postgresManifest = visit(typeNode, postgresTypeManifestVisitor) as PostgresTypeManifest;
-                const rustManifest = visit(typeNode, typeManifestVisitor);
-                if (typesMatch(postgresManifest.sqlxType, rustManifest.type)) {
-                    return prefix;
-                }
-            } catch (e) {
-                // If we can't get the manifests, fall back to .into()
-            }
-            return `${prefix}.into()`;
-        }
-    }
-
-    function buildReverseOptionType(typeNode: TypeNode, prefix: string, manifest: PostgresTypeManifest): string {
-        if (
-            !isNode(typeNode, 'optionTypeNode') &&
-            !isNode(typeNode, 'zeroableOptionTypeNode') &&
-            !isNode(typeNode, 'remainderOptionTypeNode')
-        ) {
-            throw new Error('buildReverseOptionType should only be called for option-like types');
-        }
-
-        const innerType = typeNode.item;
-
-        if (isNode(innerType, 'booleanTypeNode')) {
-            return prefix;
-        } else if (isNode(innerType, 'numberTypeNode')) {
-            const rustManifest = visit(innerType, typeManifestVisitor);
-            const rustType = rustManifest.type;
-            const postgresType = manifest.sqlxType;
-
-            if (typesMatch(postgresType, rustType)) {
-                return prefix;
-            }
-
-            const isPostgresPrimitive = isPostgresPrimitiveType(manifest.sqlxType);
-
-            if (isPostgresPrimitive) {
-                // U8, U16, U32 need try_into() with transpose() to handle Result
-                if (
-                    manifest.sqlxType.includes('U16') ||
-                    manifest.sqlxType.includes('U32') ||
-                    manifest.sqlxType.includes('U8')
-                ) {
-                    return `${prefix}.map(|value| value.try_into().map_err(|_| carbon_core::error::Error::Custom("Failed to convert value from postgres primitive".to_string()))).transpose()?`;
-                } else {
-                    return `${prefix}.map(|value| *value)`;
-                }
-            } else {
-                return prefix;
-            }
-        } else if (isNode(innerType, 'publicKeyTypeNode')) {
-            // Use * to dereference since carbon_core::postgres::primitives::Pubkey implements Deref
-            return `${prefix}.map(|value| *value)`;
-        } else if (isNode(innerType, 'stringTypeNode') || isNode(innerType, 'bytesTypeNode')) {
-            return `${prefix}.map(|value| *value)`;
-        } else {
-            const rustManifest = visit(innerType, typeManifestVisitor);
-            if (typesMatch(manifest.sqlxType, rustManifest.type)) {
-                return prefix;
-            }
-            return `${prefix}.map(|value| value.into())`;
-        }
-    }
-
-    /**
-     * Checks if two types match, accounting for Json wrappers and type aliases.
-     * Strips Json<...> wrappers and compares base types.
-     */
-    function typesMatch(postgresType: string, rustType: string): boolean {
-        let pgType = postgresType.trim();
-        const jsonMatch = pgType.match(/^Json<(.+)>$/);
-        if (jsonMatch) {
-            pgType = jsonMatch[1].trim();
-        }
-
-        const rustTypeBase = rustType.trim();
-
-        if (pgType === rustTypeBase) {
-            return true;
-        }
-
-        // Handle cases like sqlx::types::Json<T> vs T
-        if (pgType.endsWith(rustTypeBase) || rustTypeBase.endsWith(pgType)) {
-            const pgBase = pgType.split('::').pop() || pgType;
-            const rustBase = rustTypeBase.split('::').pop() || rustTypeBase;
-            if (pgBase === rustBase) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    function buildReverse(typeNode: TypeNode, prefix: string): string {
-        // Postgres reverse mapping (Row → Rust):
-        // - Primitive arrays: map elements and try_into for fixed-size
-        // - Json arrays: unwrap `.0` once then map recursively
-        // - Fixed-size arrays: collect Result<Vec<_>, _> before try_into
-        if (isNode(typeNode, 'arrayTypeNode')) {
-            const isJson = !(
-                isNode(typeNode.item, 'numberTypeNode') ||
-                isNode(typeNode.item, 'booleanTypeNode') ||
-                isNode(typeNode.item, 'bytesTypeNode') ||
-                isNode(typeNode.item, 'stringTypeNode') ||
-                isNode(typeNode.item, 'publicKeyTypeNode')
-            );
-
-            switch (typeNode.count.kind) {
-                // our target type is [T; N], T is typeNode.item, N is typeNode.count.value - from Vec<sqlx::types::Json<T>> or Vec<PrimitiveT>
-                case 'fixedCountNode':
-                    if (isJson) {
-                        // If elements are defined types or plain values, don't try to unwrap .0
-                        if (
-                            isNode(typeNode.item, 'definedTypeLinkNode') ||
-                            isNode(typeNode.item, 'structTypeNode') ||
-                            isNode(typeNode.item, 'enumTypeNode')
-                        ) {
-                            return (
-                                `${prefix}.0.into_iter().collect::<Vec<_>>()` +
-                                `.try_into().map_err(|_| carbon_core::error::Error::Custom("Failed to convert value from postgres primitive".to_string()))?`
-                            );
-                        }
-                        // JSON-stored vectors of primitives/arrays need element-level reverse then try_into at this level
-                        const innerReverse = buildReverse(typeNode.item, 'element');
-                        // If buildReverse already returns a Result (contains '?'), the collect gives us Result<Vec<T>, E>
-                        // Then we need to convert Vec<T> to [T; N] using try_into()
-                        if (innerReverse.includes('?')) {
-                            // innerReverse contains ?, so it returns Result<T, E> for each element
-                            // Collect gives Result<Vec<T>, E>, then convert Vec<T> to [T; N]
-                            // Remove the ? from innerReverse and handle Result properly
-                            const innerWithoutQuestion = innerReverse.replace(/\?$/, '');
-                            return (
-                                `${prefix}.0.into_iter().map(|element| ${innerWithoutQuestion}).collect::<Result<Vec<_>, carbon_core::error::Error>>()?` +
-                                `.try_into().map_err(|_| carbon_core::error::Error::Custom("Failed to convert value from postgres primitive".to_string()))?`
-                            );
-                        } else {
-                            // For simple expressions, wrap in Ok() for collect::<Result<Vec<_>, carbon_core::error::Error>>()
-                            // Then convert Vec<T> to [T; N] using try_into()
-                            // Check if innerReverse is just the element itself - if so, use Ok directly instead of closure
-                            const mapExpr = innerReverse === 'element' ? 'Ok' : `|element| Ok(${innerReverse})`;
-                            return (
-                                `${prefix}.0.into_iter().map(${mapExpr}).collect::<Result<Vec<_>, carbon_core::error::Error>>()` +
-                                `.map_err(|_| carbon_core::error::Error::Custom("Failed to collect array elements".to_string()))?` +
-                                `.try_into().map_err(|_| carbon_core::error::Error::Custom("Failed to convert value from postgres primitive".to_string()))?`
-                            );
-                        }
-                    } else {
-                        const innerReverse = buildReverse(typeNode.item, 'element');
-                        // If buildReverse already returns a Result (contains '?'), don't wrap in Ok()
-                        if (innerReverse.includes('?')) {
-                            // innerReverse contains ?, so it returns Result<T, E> for each element
-                            // Collect gives Result<Vec<T>, E>, then convert Vec<T> to [T; N]
-                            // Remove the ? from innerReverse and handle Result properly
-                            const innerWithoutQuestion = innerReverse.replace(/\?$/, '');
-                            return `${prefix}.into_iter().map(|element| ${innerWithoutQuestion}).collect::<Result<Vec<_>, carbon_core::error::Error>>()?.try_into().map_err(|_| carbon_core::error::Error::Custom("Failed to convert array element to primitive".to_string()))?`;
-                        } else {
-                            // For simple expressions, wrap in Ok() for collect::<Result<Vec<_>, carbon_core::error::Error>>()
-                            // Then convert Vec<T> to [T; N] using try_into()
-                            // Check if innerReverse is just the element itself - if so, use Ok directly instead of closure
-                            const mapExpr = innerReverse === 'element' ? 'Ok' : `|element| Ok(${innerReverse})`;
-                            return `${prefix}.into_iter().map(${mapExpr}).collect::<Result<Vec<_>, carbon_core::error::Error>>().map_err(|_| carbon_core::error::Error::Custom("Failed to collect array elements".to_string()))?.try_into().map_err(|_| carbon_core::error::Error::Custom("Failed to convert array element to primitive".to_string()))?`;
-                        }
-                    }
-                    break;
-                // our target type is Vec<T>, T is typeNode.item - from Vec<sqlx::types::Json<T>> or Vec<PrimitiveT>
-                case 'prefixedCountNode':
-                    if (isJson) {
-                        if (
-                            isNode(typeNode.item, 'definedTypeLinkNode') ||
-                            isNode(typeNode.item, 'structTypeNode') ||
-                            isNode(typeNode.item, 'enumTypeNode')
-                        ) {
-                            return `${prefix}.0`;
-                        }
-                        const innerReverse = buildReverse(typeNode.item, 'element');
-                        // Check if innerReverse is just the element itself (identity function)
-                        if (innerReverse === 'element' || innerReverse === '*element') {
-                            return `${prefix}.0`;
-                        }
-                        return `${prefix}.0.into_iter().map(|element| ${innerReverse}).collect()`;
-                    } else {
-                        if (isNode(typeNode.item, 'publicKeyTypeNode')) {
-                            // Pubkey from Postgres (carbon_core::postgres::primitives::Pubkey) needs conversion to Rust Pubkey (solana_pubkey::Pubkey)
-                            // Use * to dereference since carbon_core::postgres::primitives::Pubkey implements Deref to solana_pubkey::Pubkey
-                            return `${prefix}.into_iter().map(|element| *element).collect()`;
-                        }
-                        return `${prefix}.into_iter().map(|element| element.try_into()).collect::<Result<_, _>>().map_err(|_| carbon_core::error::Error::Custom("Failed to convert array element to primitive".to_string()))?`;
-                    }
-                    break;
-                case 'remainderCountNode':
-                    if (isJson) {
-                        if (
-                            isNode(typeNode.item, 'definedTypeLinkNode') ||
-                            isNode(typeNode.item, 'structTypeNode') ||
-                            isNode(typeNode.item, 'enumTypeNode')
-                        ) {
-                            return `${prefix}.0`;
-                        }
-                        const innerReverse = buildReverse(typeNode.item, 'element');
-                        // Check if innerReverse is just the element itself (identity function)
-                        // But exclude Pubkey and other types that need conversion
-                        if (
-                            (innerReverse === 'element' || innerReverse === '*element') &&
-                            !isNode(typeNode.item, 'publicKeyTypeNode')
-                        ) {
-                            return `${prefix}.0`;
-                        }
-                        return `${prefix}.0.into_iter().map(|element| ${innerReverse}).collect()`;
-                    } else {
-                        if (isNode(typeNode.item, 'publicKeyTypeNode')) {
-                            // Pubkey from Postgres (carbon_core::postgres::primitives::Pubkey) needs conversion to Rust Pubkey (solana_pubkey::Pubkey)
-                            // Use * to dereference since carbon_core::postgres::primitives::Pubkey implements Deref to solana_pubkey::Pubkey
-                            return `${prefix}.into_iter().map(|element| *element).collect()`;
-                        }
-                        // Check if conversion is needed by comparing Postgres and Rust types
-                        const postgresManifest = visit(
-                            typeNode.item,
-                            postgresTypeManifestVisitor,
-                        ) as PostgresTypeManifest;
-                        const rustManifest = visit(typeNode.item, typeManifestVisitor);
-
-                        // If Postgres type matches Rust type, no conversion needed
-                        if (typesMatch(postgresManifest.sqlxType, rustManifest.type)) {
-                            return `${prefix}.to_vec()`;
-                        }
-                        // Conversion needed, use try_into()
-                        return `${prefix}.into_iter().map(|element| element.try_into()).collect::<Result<_, _>>().map_err(|_| carbon_core::error::Error::Custom("Failed to convert array element to primitive".to_string()))?`;
-                    }
-                    break;
-            }
-        }
-        if (isNode(typeNode, 'fixedSizeTypeNode')) {
-            // Fixed-size bytes: Vec<u8> → [u8; N] with proper error handling
-            if (isNode(typeNode.type, 'bytesTypeNode')) {
-                return `${prefix}.as_slice().try_into().map_err(|_| carbon_core::error::Error::Custom("Failed to convert padding from postgres primitive: expected ${typeNode.size} bytes".to_string()))?`;
-            }
-            return buildReverse(typeNode.type, prefix);
-        }
-        if (isNode(typeNode, 'optionTypeNode')) {
-            const innerReverse = buildReverse(typeNode.item, 'value');
-            if (innerReverse.includes('?')) {
-                const innerWithoutQuestion = innerReverse.replace(/\?$/, '');
-                return `${prefix}.map(|value| ${innerWithoutQuestion}).transpose()?`;
-            }
-            // Check if innerReverse is just the variable (no conversion needed)
-            if (innerReverse === 'value' || innerReverse === '*value') {
-                return prefix;
-            }
-            return `${prefix}.map(|value| ${innerReverse})`;
-        }
-        if (isNode(typeNode, 'tupleTypeNode')) {
-            if (typeNode.items.length === 1) {
-                return `${buildReverse(typeNode.items[0], `${prefix}`)}`;
-            }
-            return `(${typeNode.items.map((it, i) => buildReverse(it, `${prefix}.${i}`)).join(', ')})`;
-        }
-        if (
-            isNode(typeNode, 'definedTypeLinkNode') ||
-            isNode(typeNode, 'structTypeNode') ||
-            isNode(typeNode, 'enumTypeNode')
-        ) {
-            return `${prefix}.0`;
-        }
-        if (isNode(typeNode, 'publicKeyTypeNode')) {
-            // Pubkey from Postgres (carbon_core::postgres::primitives::Pubkey) needs conversion to Rust Pubkey (solana_pubkey::Pubkey)
-            // Use * to dereference since carbon_core::postgres::primitives::Pubkey implements Deref to solana_pubkey::Pubkey
-            return `*${prefix}`;
-        }
-
-        if (isNode(typeNode, 'numberTypeNode')) {
-            // Get Postgres type manifest to check if conversion is needed
-            const postgresManifest = visit(typeNode, postgresTypeManifestVisitor) as PostgresTypeManifest;
-            const rustManifest = visit(typeNode, typeManifestVisitor);
-            const postgresType = postgresManifest.sqlxType;
-            const rustType = rustManifest.type;
-
-            // Check if types match (no conversion needed)
-            if (typesMatch(postgresType, rustType)) {
-                return prefix;
-            }
-
-            switch (typeNode.format) {
-                case 'u8':
-                case 'u16':
-                case 'u32':
-                    return `${prefix}.try_into().map_err(|_| carbon_core::error::Error::Custom("Failed to convert value from postgres primitive".to_string()))?`;
-                case 'u64':
-                case 'u128':
-                case 'i128':
-                    return `*${prefix}`;
-                case 'i32':
-                case 'i64':
-                    // Direct types that match between Postgres and Rust
-                    if (
-                        postgresType === rustType ||
-                        (postgresType.includes(rustType) && !postgresType.includes('U') && !postgresType.includes('I'))
-                    ) {
-                        return prefix;
-                    }
-                    break;
-                default:
-                    break;
-            }
-        }
-
-        // Check if conversion is needed by comparing types
-        try {
-            const postgresManifest = visit(typeNode, postgresTypeManifestVisitor) as PostgresTypeManifest;
-            const rustManifest = visit(typeNode, typeManifestVisitor);
-            if (typesMatch(postgresManifest.sqlxType, rustManifest.type)) {
-                return prefix;
-            }
-        } catch (e) {
-            // If we can't get manifests, fall back to .into()
-        }
-
-        return `${prefix}.into()`;
-    }
 }

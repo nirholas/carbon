@@ -3,22 +3,19 @@ use {
     crate::types::{AccountState, DecryptableBalance, EncryptedBalance, TransferFee},
     solana_pubkey::Pubkey,
     spl_pod::primitives::PodI64,
-    spl_token_2022::{
-        extension::{BaseStateWithExtensions as _, ExtensionType, StateWithExtensions},
-        solana_zk_sdk::encryption::{elgamal::ElGamalPubkey, pod::elgamal::PodElGamalPubkey},
-    },
+    spl_token_2022::extension::{BaseStateWithExtensions as _, ExtensionType, StateWithExtensions},
     spl_type_length_value::variable_len_pack::VariableLenPack,
     std::collections::HashMap,
 };
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, borsh::BorshSerialize, borsh::BorshDeserialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Extension {
     Uninitialized,
     TransferFeeConfig {
         /// Optional authority to set the fee.
-        transfer_fee_config_authority: Pubkey,
+        transfer_fee_config_authority: Option<Pubkey>,
         /// Withdraw from mint instructions must be signed by this key.
-        withdraw_withheld_authority: Pubkey,
+        withdraw_withheld_authority: Option<Pubkey>,
         /// Withheld transfer fee tokens that have been moved to the mint for
         /// withdrawal.
         withheld_amount: u64,
@@ -35,7 +32,7 @@ pub enum Extension {
         withheld_amount: u64,
     },
     MintCloseAuthority {
-        close_authority: Pubkey,
+        close_authority: Option<Pubkey>,
     },
     ConfidentialTransferMint {
         /// Authority to modify the `ConfidentialTransferMint` configuration and
@@ -48,7 +45,9 @@ pub enum Extension {
         /// * If `true`, no approval is required and new accounts may be used
         ///   immediately.
         /// * If `false`, the authority must approve newly configured accounts
-        ///   (see `ConfidentialTransferInstruction::ConfigureAccount`).
+        ///   (see
+        ///
+        /// `ConfidentialTransferInstruction::ConfigureAccount`).
         auto_approve_new_accounts: bool,
         /// Authority to decode any transfer amount in a confidential transfer.
         auditor_elgamal_pubkey: Option<Pubkey>,
@@ -99,7 +98,7 @@ pub enum Extension {
     },
     NonTransferable {},
     InterestBearingConfig {
-        rate_authority: Pubkey,
+        rate_authority: Option<Pubkey>,
         initialization_timestamp: u64,
         pre_update_average_rate: i16,
         last_update_timestamp: u64,
@@ -111,14 +110,14 @@ pub enum Extension {
         lock_cpi: bool,
     },
     PermanentDelegate {
-        delegate: Pubkey,
+        delegate: Option<Pubkey>,
     },
     NonTransferableAccount {},
     TransferHook {
         /// The transfer hook update authority.
-        authority: Pubkey,
+        authority: Option<Pubkey>,
         /// The transfer hook program account.
-        program_id: Pubkey,
+        program_id: Option<Pubkey>,
     },
     TransferHookAccount {
         /// Whether or not this account is currently transferring tokens
@@ -200,9 +199,20 @@ pub enum Extension {
         /// The member number.
         member_number: u64,
     },
-    ConfidentialMintBurn,
+    ConfidentialMintBurn {
+        /// The confidential supply of the mint (encrypted by
+        /// `supply_elgamal_pubkey`).
+        confidential_supply: EncryptedBalance,
+        /// The decryptable confidential supply of the mint.
+        decryptable_supply: DecryptableBalance,
+        /// The ElGamal pubkey used to encrypt the confidential supply.
+        supply_elgamal_pubkey: Pubkey,
+        /// The amount of burnt tokens that have not yet been applied to the
+        /// confidential supply (encrypted by `supply_elgamal_pubkey`).
+        pending_burn: EncryptedBalance,
+    },
     ScaledUiAmountConfig {
-        authority: Pubkey,
+        authority: Option<Pubkey>,
         multiplier: f64,
         new_multiplier_effective_timestamp: u64,
         new_multiplier: f64,
@@ -211,7 +221,407 @@ pub enum Extension {
         authority: Option<Pubkey>,
         paused: bool,
     },
-    PausableAccount,
+    PausableAccount {},
+    PermissionedBurn {
+        /// Authority that is required for burning
+        authority: Option<Pubkey>,
+    },
+}
+
+// The tag is a u16, wider than the one byte borsh's derive reads.
+impl borsh::BorshDeserialize for Extension {
+    fn deserialize_reader<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let tag: u16 = borsh::BorshDeserialize::deserialize_reader(reader)?;
+        match tag {
+            0 => Ok(Self::Uninitialized),
+            1 => Ok(Self::TransferFeeConfig {
+                transfer_fee_config_authority: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                withdraw_withheld_authority: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                withheld_amount: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                older_transfer_fee: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                newer_transfer_fee: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            }),
+            2 => Ok(Self::TransferFeeAmount {
+                withheld_amount: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            }),
+            3 => Ok(Self::MintCloseAuthority {
+                close_authority: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            }),
+            4 => Ok(Self::ConfidentialTransferMint {
+                authority: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                auto_approve_new_accounts: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                auditor_elgamal_pubkey: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            }),
+            5 => Ok(Self::ConfidentialTransferAccount {
+                approved: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                elgamal_pubkey: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                pending_balance_low: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                pending_balance_high: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                available_balance: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                decryptable_available_balance: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                allow_confidential_credits: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                allow_non_confidential_credits: borsh::BorshDeserialize::deserialize_reader(
+                    reader,
+                )?,
+                pending_balance_credit_counter: borsh::BorshDeserialize::deserialize_reader(
+                    reader,
+                )?,
+                maximum_pending_balance_credit_counter:
+                    borsh::BorshDeserialize::deserialize_reader(reader)?,
+                expected_pending_balance_credit_counter:
+                    borsh::BorshDeserialize::deserialize_reader(reader)?,
+                actual_pending_balance_credit_counter: borsh::BorshDeserialize::deserialize_reader(
+                    reader,
+                )?,
+            }),
+            6 => Ok(Self::DefaultAccountState {
+                state: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            }),
+            7 => Ok(Self::ImmutableOwner {}),
+            8 => Ok(Self::MemoTransfer {
+                require_incoming_transfer_memos: borsh::BorshDeserialize::deserialize_reader(
+                    reader,
+                )?,
+            }),
+            9 => Ok(Self::NonTransferable {}),
+            10 => Ok(Self::InterestBearingConfig {
+                rate_authority: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                initialization_timestamp: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                pre_update_average_rate: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                last_update_timestamp: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                current_rate: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            }),
+            11 => Ok(Self::CpiGuard {
+                lock_cpi: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            }),
+            12 => Ok(Self::PermanentDelegate {
+                delegate: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            }),
+            13 => Ok(Self::NonTransferableAccount {}),
+            14 => Ok(Self::TransferHook {
+                authority: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                program_id: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            }),
+            15 => Ok(Self::TransferHookAccount {
+                transferring: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            }),
+            16 => Ok(Self::ConfidentialTransferFee {
+                authority: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                elgamal_pubkey: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                harvest_to_mint_enabled: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                withheld_amount: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            }),
+            17 => Ok(Self::ConfidentialTransferFeeAmount {
+                withheld_amount: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            }),
+            18 => Ok(Self::MetadataPointer {
+                authority: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                metadata_address: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            }),
+            19 => Ok(Self::TokenMetadata {
+                update_authority: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                mint: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                name: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                symbol: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                uri: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                additional_metadata: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            }),
+            20 => Ok(Self::GroupPointer {
+                authority: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                group_address: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            }),
+            21 => Ok(Self::TokenGroup {
+                update_authority: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                mint: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                size: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                max_size: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            }),
+            22 => Ok(Self::GroupMemberPointer {
+                authority: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                member_address: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            }),
+            23 => Ok(Self::TokenGroupMember {
+                mint: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                group: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                member_number: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            }),
+            24 => Ok(Self::ConfidentialMintBurn {
+                confidential_supply: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                decryptable_supply: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                supply_elgamal_pubkey: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                pending_burn: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            }),
+            25 => Ok(Self::ScaledUiAmountConfig {
+                authority: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                multiplier: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                new_multiplier_effective_timestamp: borsh::BorshDeserialize::deserialize_reader(
+                    reader,
+                )?,
+                new_multiplier: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            }),
+            26 => Ok(Self::PausableConfig {
+                authority: borsh::BorshDeserialize::deserialize_reader(reader)?,
+                paused: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            }),
+            27 => Ok(Self::PausableAccount {}),
+            28 => Ok(Self::PermissionedBurn {
+                authority: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            }),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unknown enum tag",
+            )),
+        }
+    }
+}
+
+impl borsh::BorshSerialize for Extension {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        match self {
+            Self::Uninitialized => {
+                borsh::BorshSerialize::serialize(&0u16, writer)?;
+            }
+            Self::TransferFeeConfig {
+                transfer_fee_config_authority: field0,
+                withdraw_withheld_authority: field1,
+                withheld_amount: field2,
+                older_transfer_fee: field3,
+                newer_transfer_fee: field4,
+            } => {
+                borsh::BorshSerialize::serialize(&1u16, writer)?;
+                borsh::BorshSerialize::serialize(field0, writer)?;
+                borsh::BorshSerialize::serialize(field1, writer)?;
+                borsh::BorshSerialize::serialize(field2, writer)?;
+                borsh::BorshSerialize::serialize(field3, writer)?;
+                borsh::BorshSerialize::serialize(field4, writer)?;
+            }
+            Self::TransferFeeAmount {
+                withheld_amount: field0,
+            } => {
+                borsh::BorshSerialize::serialize(&2u16, writer)?;
+                borsh::BorshSerialize::serialize(field0, writer)?;
+            }
+            Self::MintCloseAuthority {
+                close_authority: field0,
+            } => {
+                borsh::BorshSerialize::serialize(&3u16, writer)?;
+                borsh::BorshSerialize::serialize(field0, writer)?;
+            }
+            Self::ConfidentialTransferMint {
+                authority: field0,
+                auto_approve_new_accounts: field1,
+                auditor_elgamal_pubkey: field2,
+            } => {
+                borsh::BorshSerialize::serialize(&4u16, writer)?;
+                borsh::BorshSerialize::serialize(field0, writer)?;
+                borsh::BorshSerialize::serialize(field1, writer)?;
+                borsh::BorshSerialize::serialize(field2, writer)?;
+            }
+            Self::ConfidentialTransferAccount {
+                approved: field0,
+                elgamal_pubkey: field1,
+                pending_balance_low: field2,
+                pending_balance_high: field3,
+                available_balance: field4,
+                decryptable_available_balance: field5,
+                allow_confidential_credits: field6,
+                allow_non_confidential_credits: field7,
+                pending_balance_credit_counter: field8,
+                maximum_pending_balance_credit_counter: field9,
+                expected_pending_balance_credit_counter: field10,
+                actual_pending_balance_credit_counter: field11,
+            } => {
+                borsh::BorshSerialize::serialize(&5u16, writer)?;
+                borsh::BorshSerialize::serialize(field0, writer)?;
+                borsh::BorshSerialize::serialize(field1, writer)?;
+                borsh::BorshSerialize::serialize(field2, writer)?;
+                borsh::BorshSerialize::serialize(field3, writer)?;
+                borsh::BorshSerialize::serialize(field4, writer)?;
+                borsh::BorshSerialize::serialize(field5, writer)?;
+                borsh::BorshSerialize::serialize(field6, writer)?;
+                borsh::BorshSerialize::serialize(field7, writer)?;
+                borsh::BorshSerialize::serialize(field8, writer)?;
+                borsh::BorshSerialize::serialize(field9, writer)?;
+                borsh::BorshSerialize::serialize(field10, writer)?;
+                borsh::BorshSerialize::serialize(field11, writer)?;
+            }
+            Self::DefaultAccountState { state: field0 } => {
+                borsh::BorshSerialize::serialize(&6u16, writer)?;
+                borsh::BorshSerialize::serialize(field0, writer)?;
+            }
+            Self::ImmutableOwner {} => {
+                borsh::BorshSerialize::serialize(&7u16, writer)?;
+            }
+            Self::MemoTransfer {
+                require_incoming_transfer_memos: field0,
+            } => {
+                borsh::BorshSerialize::serialize(&8u16, writer)?;
+                borsh::BorshSerialize::serialize(field0, writer)?;
+            }
+            Self::NonTransferable {} => {
+                borsh::BorshSerialize::serialize(&9u16, writer)?;
+            }
+            Self::InterestBearingConfig {
+                rate_authority: field0,
+                initialization_timestamp: field1,
+                pre_update_average_rate: field2,
+                last_update_timestamp: field3,
+                current_rate: field4,
+            } => {
+                borsh::BorshSerialize::serialize(&10u16, writer)?;
+                borsh::BorshSerialize::serialize(field0, writer)?;
+                borsh::BorshSerialize::serialize(field1, writer)?;
+                borsh::BorshSerialize::serialize(field2, writer)?;
+                borsh::BorshSerialize::serialize(field3, writer)?;
+                borsh::BorshSerialize::serialize(field4, writer)?;
+            }
+            Self::CpiGuard { lock_cpi: field0 } => {
+                borsh::BorshSerialize::serialize(&11u16, writer)?;
+                borsh::BorshSerialize::serialize(field0, writer)?;
+            }
+            Self::PermanentDelegate { delegate: field0 } => {
+                borsh::BorshSerialize::serialize(&12u16, writer)?;
+                borsh::BorshSerialize::serialize(field0, writer)?;
+            }
+            Self::NonTransferableAccount {} => {
+                borsh::BorshSerialize::serialize(&13u16, writer)?;
+            }
+            Self::TransferHook {
+                authority: field0,
+                program_id: field1,
+            } => {
+                borsh::BorshSerialize::serialize(&14u16, writer)?;
+                borsh::BorshSerialize::serialize(field0, writer)?;
+                borsh::BorshSerialize::serialize(field1, writer)?;
+            }
+            Self::TransferHookAccount {
+                transferring: field0,
+            } => {
+                borsh::BorshSerialize::serialize(&15u16, writer)?;
+                borsh::BorshSerialize::serialize(field0, writer)?;
+            }
+            Self::ConfidentialTransferFee {
+                authority: field0,
+                elgamal_pubkey: field1,
+                harvest_to_mint_enabled: field2,
+                withheld_amount: field3,
+            } => {
+                borsh::BorshSerialize::serialize(&16u16, writer)?;
+                borsh::BorshSerialize::serialize(field0, writer)?;
+                borsh::BorshSerialize::serialize(field1, writer)?;
+                borsh::BorshSerialize::serialize(field2, writer)?;
+                borsh::BorshSerialize::serialize(field3, writer)?;
+            }
+            Self::ConfidentialTransferFeeAmount {
+                withheld_amount: field0,
+            } => {
+                borsh::BorshSerialize::serialize(&17u16, writer)?;
+                borsh::BorshSerialize::serialize(field0, writer)?;
+            }
+            Self::MetadataPointer {
+                authority: field0,
+                metadata_address: field1,
+            } => {
+                borsh::BorshSerialize::serialize(&18u16, writer)?;
+                borsh::BorshSerialize::serialize(field0, writer)?;
+                borsh::BorshSerialize::serialize(field1, writer)?;
+            }
+            Self::TokenMetadata {
+                update_authority: field0,
+                mint: field1,
+                name: field2,
+                symbol: field3,
+                uri: field4,
+                additional_metadata: field5,
+            } => {
+                borsh::BorshSerialize::serialize(&19u16, writer)?;
+                borsh::BorshSerialize::serialize(field0, writer)?;
+                borsh::BorshSerialize::serialize(field1, writer)?;
+                borsh::BorshSerialize::serialize(field2, writer)?;
+                borsh::BorshSerialize::serialize(field3, writer)?;
+                borsh::BorshSerialize::serialize(field4, writer)?;
+                borsh::BorshSerialize::serialize(field5, writer)?;
+            }
+            Self::GroupPointer {
+                authority: field0,
+                group_address: field1,
+            } => {
+                borsh::BorshSerialize::serialize(&20u16, writer)?;
+                borsh::BorshSerialize::serialize(field0, writer)?;
+                borsh::BorshSerialize::serialize(field1, writer)?;
+            }
+            Self::TokenGroup {
+                update_authority: field0,
+                mint: field1,
+                size: field2,
+                max_size: field3,
+            } => {
+                borsh::BorshSerialize::serialize(&21u16, writer)?;
+                borsh::BorshSerialize::serialize(field0, writer)?;
+                borsh::BorshSerialize::serialize(field1, writer)?;
+                borsh::BorshSerialize::serialize(field2, writer)?;
+                borsh::BorshSerialize::serialize(field3, writer)?;
+            }
+            Self::GroupMemberPointer {
+                authority: field0,
+                member_address: field1,
+            } => {
+                borsh::BorshSerialize::serialize(&22u16, writer)?;
+                borsh::BorshSerialize::serialize(field0, writer)?;
+                borsh::BorshSerialize::serialize(field1, writer)?;
+            }
+            Self::TokenGroupMember {
+                mint: field0,
+                group: field1,
+                member_number: field2,
+            } => {
+                borsh::BorshSerialize::serialize(&23u16, writer)?;
+                borsh::BorshSerialize::serialize(field0, writer)?;
+                borsh::BorshSerialize::serialize(field1, writer)?;
+                borsh::BorshSerialize::serialize(field2, writer)?;
+            }
+            Self::ConfidentialMintBurn {
+                confidential_supply: field0,
+                decryptable_supply: field1,
+                supply_elgamal_pubkey: field2,
+                pending_burn: field3,
+            } => {
+                borsh::BorshSerialize::serialize(&24u16, writer)?;
+                borsh::BorshSerialize::serialize(field0, writer)?;
+                borsh::BorshSerialize::serialize(field1, writer)?;
+                borsh::BorshSerialize::serialize(field2, writer)?;
+                borsh::BorshSerialize::serialize(field3, writer)?;
+            }
+            Self::ScaledUiAmountConfig {
+                authority: field0,
+                multiplier: field1,
+                new_multiplier_effective_timestamp: field2,
+                new_multiplier: field3,
+            } => {
+                borsh::BorshSerialize::serialize(&25u16, writer)?;
+                borsh::BorshSerialize::serialize(field0, writer)?;
+                borsh::BorshSerialize::serialize(field1, writer)?;
+                borsh::BorshSerialize::serialize(field2, writer)?;
+                borsh::BorshSerialize::serialize(field3, writer)?;
+            }
+            Self::PausableConfig {
+                authority: field0,
+                paused: field1,
+            } => {
+                borsh::BorshSerialize::serialize(&26u16, writer)?;
+                borsh::BorshSerialize::serialize(field0, writer)?;
+                borsh::BorshSerialize::serialize(field1, writer)?;
+            }
+            Self::PausableAccount {} => {
+                borsh::BorshSerialize::serialize(&27u16, writer)?;
+            }
+            Self::PermissionedBurn { authority: field0 } => {
+                borsh::BorshSerialize::serialize(&28u16, writer)?;
+                borsh::BorshSerialize::serialize(field0, writer)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Extension {
@@ -223,8 +633,8 @@ impl Extension {
             ExtensionType::Uninitialized => None,
             ExtensionType::TransferFeeConfig => {
                 state_with_extensions.get_extension::<spl_token_2022::extension::transfer_fee::TransferFeeConfig>().map(|extension| Extension::TransferFeeConfig {
-                        transfer_fee_config_authority: extension.transfer_fee_config_authority.0,
-                        withdraw_withheld_authority: extension.withdraw_withheld_authority.0,
+                        transfer_fee_config_authority: extension.transfer_fee_config_authority.get(),
+                        withdraw_withheld_authority: extension.withdraw_withheld_authority.get(),
                         withheld_amount: extension.withheld_amount.into(),
                         older_transfer_fee: TransferFee {
                             epoch: extension.older_transfer_fee.epoch.into(),
@@ -240,14 +650,14 @@ impl Extension {
             }
             ExtensionType::MintCloseAuthority => {
                 state_with_extensions.get_extension::<spl_token_2022::extension::mint_close_authority::MintCloseAuthority>().map(|extension| Extension::MintCloseAuthority {
-                    close_authority: extension.close_authority.0,
+                    close_authority: extension.close_authority.get(),
                 }).ok()
             }
             ExtensionType::ConfidentialTransferMint => {
                 state_with_extensions.get_extension::<spl_token_2022::extension::confidential_transfer::ConfidentialTransferMint>().map(|extension| Some(Extension::ConfidentialTransferMint {
                     authority: extension.authority.into(),
                     auto_approve_new_accounts: extension.auto_approve_new_accounts.into(),
-                    auditor_elgamal_pubkey: Option::<PodElGamalPubkey>::from(extension.auditor_elgamal_pubkey).and_then(|pubkey| ElGamalPubkey::try_from(pubkey).ok().map(|elgamal| Pubkey::new_from_array(elgamal.into()))),
+                    auditor_elgamal_pubkey: extension.auditor_elgamal_pubkey.get().map(|pubkey| Pubkey::new_from_array(pubkey.0)),
                 })).ok().flatten()
             }
             ExtensionType::DefaultAccountState => {
@@ -265,7 +675,7 @@ impl Extension {
             }
             ExtensionType::InterestBearingConfig => {
                 state_with_extensions.get_extension::<spl_token_2022::extension::interest_bearing_mint::InterestBearingConfig>().map(|extension| Extension::InterestBearingConfig {
-                    rate_authority: extension.rate_authority.0,
+                    rate_authority: extension.rate_authority.get(),
                     // SAFETY: PodI64 and u64 have the same size (8 bytes) and alignment.
                     // PodI64 is a transparent wrapper around i64, and we're converting to u64 for timestamp representation.
                     // This is safe because we're only reading the bytes, not modifying memory layout.
@@ -280,31 +690,22 @@ impl Extension {
             }
             ExtensionType::PermanentDelegate => {
                 state_with_extensions.get_extension::<spl_token_2022::extension::permanent_delegate::PermanentDelegate>().map(|extension| Extension::PermanentDelegate {
-                    delegate: extension.delegate.0,
+                    delegate: extension.delegate.get(),
                 }).ok()
             }
             ExtensionType::TransferHook => {
                 state_with_extensions.get_extension::<spl_token_2022::extension::transfer_hook::TransferHook>().map(|extension| Extension::TransferHook {
-                    authority: extension.authority.0,
-                    program_id: extension.program_id.0,
+                    authority: extension.authority.get(),
+                    program_id: extension.program_id.get(),
                 }).ok()
             }
             ExtensionType::ConfidentialTransferFeeConfig => {
-                state_with_extensions.get_extension::<spl_token_2022::extension::confidential_transfer_fee::ConfidentialTransferFeeConfig>().map(|extension| {
-                    if let (Some(elgamal_pubkey), Some(withheld_amount)) = (
-                        ElGamalPubkey::try_from(extension.withdraw_withheld_authority_elgamal_pubkey).ok(),
-                        spl_token_2022::solana_zk_sdk::encryption::elgamal::ElGamalCiphertext::try_from(extension.withheld_amount).ok(),
-                    ) {
-                        Some(Extension::ConfidentialTransferFee {
+                state_with_extensions.get_extension::<spl_token_2022::extension::confidential_transfer_fee::ConfidentialTransferFeeConfig>().map(|extension| Extension::ConfidentialTransferFee {
                             authority: extension.authority.into(),
                             harvest_to_mint_enabled: extension.harvest_to_mint_enabled.into(),
-                            elgamal_pubkey: Pubkey::new_from_array(elgamal_pubkey.into()),
-                            withheld_amount: EncryptedBalance(withheld_amount.to_bytes()),
-                        })
-                    } else {
-                        None
-                    }
-                }).ok().flatten()
+                            elgamal_pubkey: Pubkey::new_from_array(extension.withdraw_withheld_authority_elgamal_pubkey.0),
+                            withheld_amount: EncryptedBalance(extension.withheld_amount.0),
+                        }).ok()
             }
             ExtensionType::MetadataPointer => {
                 state_with_extensions.get_extension::<spl_token_2022::extension::metadata_pointer::MetadataPointer>().map(|extension| Extension::MetadataPointer {
@@ -343,7 +744,12 @@ impl Extension {
                 }).ok()
             }
             ExtensionType::ConfidentialMintBurn => {
-                state_with_extensions.get_extension::<spl_token_2022::extension::confidential_mint_burn::ConfidentialMintBurn>().map(|_extension| Extension::ConfidentialMintBurn).ok()
+                state_with_extensions.get_extension::<spl_token_2022::extension::confidential_mint_burn::ConfidentialMintBurn>().map(|extension| Extension::ConfidentialMintBurn {
+                    confidential_supply: EncryptedBalance(extension.confidential_supply.0),
+                    decryptable_supply: DecryptableBalance(extension.decryptable_supply.0),
+                    supply_elgamal_pubkey: Pubkey::new_from_array(extension.supply_elgamal_pubkey.0),
+                    pending_burn: EncryptedBalance(extension.pending_burn.0),
+                }).ok()
             }
             ExtensionType::TokenGroupMember => {
                 state_with_extensions.get_extension_bytes::<spl_token_group_interface::state::TokenGroupMember>().map(|extension| spl_pod::bytemuck::pod_from_bytes::<spl_token_group_interface::state::TokenGroupMember>(extension).ok().map(|extension| Extension::TokenGroupMember {
@@ -354,7 +760,7 @@ impl Extension {
             },
             ExtensionType::ScaledUiAmount => {
                 state_with_extensions.get_extension::<spl_token_2022::extension::scaled_ui_amount::ScaledUiAmountConfig>().map(|extension| Extension::ScaledUiAmountConfig {
-                        authority: extension.authority.0,
+                        authority: extension.authority.get(),
                         multiplier: extension.multiplier.into(),
                         // SAFETY: PodI64 and [u8; 8] have the same size (8 bytes) and alignment.
                         // PodI64 is a transparent wrapper around i64, and we're converting to byte array for timestamp representation.
@@ -367,6 +773,11 @@ impl Extension {
                 state_with_extensions.get_extension::<spl_token_2022::extension::pausable::PausableConfig>().map(|extension| Extension::PausableConfig {
                     authority: extension.authority.into(),
                     paused: extension.paused.into(),
+                }).ok()
+            }
+            ExtensionType::PermissionedBurn => {
+                state_with_extensions.get_extension::<spl_token_2022::extension::permissioned_burn::PermissionedBurnConfig>().map(|extension| Extension::PermissionedBurn {
+                    authority: extension.authority.into(),
                 }).ok()
             }
             _ => None,
@@ -384,32 +795,20 @@ impl Extension {
                     }).ok()
             }
             ExtensionType::ConfidentialTransferAccount => {
-                state_with_extensions.get_extension::<spl_token_2022::extension::confidential_transfer::ConfidentialTransferAccount>().map(|extension| {
-                    if let (Some(elgamal_pubkey), Some(pending_balance_lo), Some(pending_balance_hi), Some(available_balance), Some(decryptable_available_balance)) = (
-                        ElGamalPubkey::try_from(extension.elgamal_pubkey).ok(),
-                        spl_token_2022::solana_zk_sdk::encryption::elgamal::ElGamalCiphertext::try_from(extension.pending_balance_lo).ok(),
-                        spl_token_2022::solana_zk_sdk::encryption::elgamal::ElGamalCiphertext::try_from(extension.pending_balance_hi).ok(),
-                        spl_token_2022::solana_zk_sdk::encryption::elgamal::ElGamalCiphertext::try_from(extension.available_balance).ok(),
-                        spl_token_2022::solana_zk_sdk::encryption::auth_encryption::AeCiphertext::try_from(extension.decryptable_available_balance).ok(),
-                    ) {
-                        Some(Extension::ConfidentialTransferAccount {
+                state_with_extensions.get_extension::<spl_token_2022::extension::confidential_transfer::ConfidentialTransferAccount>().map(|extension| Extension::ConfidentialTransferAccount {
                             approved: extension.approved.into(),
-                            elgamal_pubkey: Pubkey::new_from_array(elgamal_pubkey.into()),
-                            pending_balance_low: EncryptedBalance(pending_balance_lo.to_bytes()),
-                            pending_balance_high: EncryptedBalance(pending_balance_hi.to_bytes()),
-                            available_balance: EncryptedBalance(available_balance.to_bytes()),
-                            decryptable_available_balance: DecryptableBalance(decryptable_available_balance.to_bytes()),
+                            elgamal_pubkey: Pubkey::new_from_array(extension.elgamal_pubkey.0),
+                            pending_balance_low: EncryptedBalance(extension.pending_balance_lo.0),
+                            pending_balance_high: EncryptedBalance(extension.pending_balance_hi.0),
+                            available_balance: EncryptedBalance(extension.available_balance.0),
+                            decryptable_available_balance: DecryptableBalance(extension.decryptable_available_balance.0),
                             allow_confidential_credits: extension.allow_confidential_credits.into(),
                             allow_non_confidential_credits: extension.allow_non_confidential_credits.into(),
                             pending_balance_credit_counter: extension.pending_balance_credit_counter.into(),
                             maximum_pending_balance_credit_counter: extension.maximum_pending_balance_credit_counter.into(),
                             expected_pending_balance_credit_counter: extension.expected_pending_balance_credit_counter.into(),
                             actual_pending_balance_credit_counter: extension.actual_pending_balance_credit_counter.into(),
-                        })
-                    } else {
-                        None
-                    }
-                }).ok().flatten()
+                        }).ok()
             }
             ExtensionType::MemoTransfer => {
                 state_with_extensions.get_extension::<spl_token_2022::extension::memo_transfer::MemoTransfer>().map(|extension| Extension::MemoTransfer {
@@ -430,16 +829,12 @@ impl Extension {
                 }).ok()
             }
             ExtensionType::ConfidentialTransferFeeAmount => {
-                state_with_extensions.get_extension::<spl_token_2022::extension::confidential_transfer_fee::ConfidentialTransferFeeAmount>().map(|extension| {
-                    spl_token_2022::solana_zk_sdk::encryption::elgamal::ElGamalCiphertext::try_from(extension.withheld_amount).ok().map(|withheld_amount| {
-                        Extension::ConfidentialTransferFeeAmount {
-                            withheld_amount: EncryptedBalance(withheld_amount.to_bytes()),
-                        }
-                    })
-                }).ok().flatten()
+                state_with_extensions.get_extension::<spl_token_2022::extension::confidential_transfer_fee::ConfidentialTransferFeeAmount>().map(|extension| Extension::ConfidentialTransferFeeAmount {
+                    withheld_amount: EncryptedBalance(extension.withheld_amount.0),
+                }).ok()
             }
             ExtensionType::PausableAccount => {
-                state_with_extensions.get_extension::<spl_token_2022::extension::pausable::PausableAccount>().map(|_extension| Extension::PausableAccount).ok()
+                state_with_extensions.get_extension::<spl_token_2022::extension::pausable::PausableAccount>().map(|_extension| Extension::PausableAccount {}).ok()
             }
             _ => None,
         }

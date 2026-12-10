@@ -1,32 +1,26 @@
-//! Provides utility functions to transform transaction data into various
-//! representations within the `carbon-core` framework.
+//! Internal helpers that turn datasource payloads into pipeline-ready
+//! shapes.
 //!
-//! This module includes functions for extracting transaction metadata, parsing
-//! instructions, and nesting instructions based on stack depth. It also offers
-//! transformations for Solana transaction components into suitable formats for
-//! the framework, enabling flexible processing of transaction data.
+//! # Components
 //!
-//! ## Key Components
-//!
-//! - **Metadata Extraction**: Extracts essential transaction metadata for
-//!   processing.
-//! - **Instruction Parsing**: Parses both top-level and nested instructions
-//!   from transactions.
-//! - **Account Metadata**: Converts account data into a standardized format for
-//!   transactions.
-//!
-//! ## Notes
-//!
-//! - The module supports both legacy and v0 transactions, including handling of
-//!   loaded addresses and inner instructions.
+//! - [`extract_instructions_with_metadata`] — flattens the top-level
+//!   instructions and inner-instructions of a `TransactionUpdate` into a single
+//!   ordered list paired with `InstructionMetadata`.
+//! - [`transaction_metadata_from_original_meta`] — converts the string-typed
+//!   `UiTransactionStatusMeta` (RPC representation) into the binary
+//!   `TransactionStatusMeta` that the pipeline expects.
+
+#[cfg(feature = "yellowstone")]
+pub mod yellowstone;
 
 use {
     crate::{
-        collection::InstructionDecoderCollection,
         datasource::TransactionUpdate,
         error::{CarbonResult, Error},
-        instruction::{DecodedInstruction, InstructionMetadata, MAX_INSTRUCTION_STACK_DEPTH},
-        schema::ParsedInstruction,
+        instruction::{
+            lacks_stack_heights, stack_heights_from_logs, InstructionMetadata,
+            MAX_INSTRUCTION_STACK_DEPTH,
+        },
         transaction::TransactionMetadata,
     },
     solana_instruction::AccountMeta,
@@ -34,59 +28,43 @@ use {
         compiled_instruction::CompiledInstruction, v0::LoadedAddresses, VersionedMessage,
     },
     solana_pubkey::Pubkey,
-    solana_transaction_context::TransactionReturnData,
+    solana_transaction_context::transaction::TransactionReturnData,
     solana_transaction_status::{
-        option_serializer::OptionSerializer, InnerInstruction, InnerInstructions, Reward,
-        TransactionStatusMeta, TransactionTokenBalance, UiInstruction, UiLoadedAddresses,
-        UiTransactionStatusMeta,
+        InnerInstruction, InnerInstructions, Reward, TransactionStatusMeta,
+        TransactionTokenBalance, UiInstruction, UiLoadedAddresses, UiTransactionStatusMeta,
     },
     std::{collections::HashSet, str::FromStr, sync::Arc},
 };
 
-/// Extracts instructions with metadata from a transaction update.
-///
-/// This function parses both top-level and inner instructions, associating them
-/// with metadata such as stack height and account information. It provides a
-/// detailed breakdown of each instruction, useful for further processing.
-///
-/// # Parameters
-///
-/// - `transaction_metadata`: Metadata about the transaction from which
-///   instructions are extracted.
-/// - `transaction_update`: The `TransactionUpdate` containing the transaction's
-///   data and message.
-///
-/// # Returns
-///
-/// A `CarbonResult<Vec<(InstructionMetadata,
-/// solana_instruction::Instruction)>>` containing instructions along with
-/// their associated metadata.
-///
-/// # Errors
-///
-/// Returns an error if any account metadata required for instruction processing
-/// is missing.
 pub fn extract_instructions_with_metadata(
     transaction_metadata: &Arc<TransactionMetadata>,
     transaction_update: &TransactionUpdate,
 ) -> CarbonResult<Vec<(InstructionMetadata, solana_instruction::Instruction)>> {
-    log::trace!(
-        "extract_instructions_with_metadata(transaction_metadata: {transaction_metadata:?}, transaction_update: {transaction_update:?})"
-    );
+    Ok(extract_instructions_from_parts(
+        transaction_metadata,
+        &transaction_update.transaction.message,
+        &transaction_update.meta,
+    ))
+}
 
-    let message = &transaction_update.transaction.message;
-    let meta = &transaction_update.meta;
+pub(crate) fn extract_instructions_from_parts(
+    transaction_metadata: &Arc<TransactionMetadata>,
+    message: &VersionedMessage,
+    meta: &TransactionStatusMeta,
+) -> Vec<(InstructionMetadata, solana_instruction::Instruction)> {
     let mut instructions_with_metadata = Vec::with_capacity(32);
 
     match message {
         VersionedMessage::Legacy(legacy) => {
             process_instructions(
                 &legacy.account_keys,
-                &legacy.instructions,
-                &meta.inner_instructions,
+                message,
+                meta,
                 transaction_metadata,
                 &mut instructions_with_metadata,
-                |_, idx| legacy.is_maybe_writable(idx, None),
+                |_, idx| {
+                    legacy.is_maybe_writable_with_reserved_addresses(idx, None::<&HashSet<Pubkey>>)
+                },
                 |_, idx| legacy.is_signer(idx),
             );
         }
@@ -103,23 +81,51 @@ pub fn extract_instructions_with_metadata(
 
             process_instructions(
                 &account_keys,
-                &v0.instructions,
-                &meta.inner_instructions,
+                message,
+                meta,
                 transaction_metadata,
                 &mut instructions_with_metadata,
-                |key, _| meta.loaded_addresses.writable.contains(key),
+                |key, idx| {
+                    let num_static = v0.account_keys.len();
+                    if idx < num_static {
+                        let num_signers = v0.header.num_required_signatures as usize;
+                        let num_readonly_signed = v0.header.num_readonly_signed_accounts as usize;
+                        let num_readonly_unsigned =
+                            v0.header.num_readonly_unsigned_accounts as usize;
+                        if idx < num_signers {
+                            idx < num_signers - num_readonly_signed
+                        } else {
+                            idx < num_static - num_readonly_unsigned
+                        }
+                    } else {
+                        meta.loaded_addresses.writable.contains(key)
+                    }
+                },
                 |_, idx| idx < v0.header.num_required_signatures as usize,
+            );
+        }
+        VersionedMessage::V1(v1) => {
+            process_instructions(
+                &v1.account_keys,
+                message,
+                meta,
+                transaction_metadata,
+                &mut instructions_with_metadata,
+                |_, idx| {
+                    v1.is_maybe_writable_with_reserved_addresses(idx, None::<&HashSet<Pubkey>>)
+                },
+                |_, idx| v1.is_signer(idx),
             );
         }
     }
 
-    Ok(instructions_with_metadata)
+    instructions_with_metadata
 }
 
 fn process_instructions<F1, F2>(
     account_keys: &[Pubkey],
-    instructions: &[CompiledInstruction],
-    inner: &Option<Vec<InnerInstructions>>,
+    message: &VersionedMessage,
+    meta: &TransactionStatusMeta,
     transaction_metadata: &Arc<TransactionMetadata>,
     result: &mut Vec<(InstructionMetadata, solana_instruction::Instruction)>,
     is_writable: F1,
@@ -128,7 +134,17 @@ fn process_instructions<F1, F2>(
     F1: Fn(&Pubkey, usize) -> bool,
     F2: Fn(&Pubkey, usize) -> bool,
 {
-    for (i, compiled_instruction) in instructions.iter().enumerate() {
+    for (i, compiled_instruction) in message.instructions().iter().enumerate() {
+        let Some(instruction) =
+            build_instruction(account_keys, compiled_instruction, &is_writable, &is_signer)
+        else {
+            log::warn!(
+                "unresolvable account in transaction {} at instruction {}, dropping the instruction and its inner instructions",
+                transaction_metadata.signature,
+                i,
+            );
+            continue;
+        };
         result.push((
             InstructionMetadata {
                 transaction_metadata: transaction_metadata.clone(),
@@ -136,22 +152,66 @@ fn process_instructions<F1, F2>(
                 index: i as u32,
                 absolute_path: vec![i as u8],
             },
-            build_instruction(account_keys, compiled_instruction, &is_writable, &is_signer),
+            instruction,
         ));
 
-        if let Some(inner_instructions) = inner {
+        if let Some(inner_instructions) = &meta.inner_instructions {
             for inner_tx in inner_instructions {
                 if inner_tx.index as usize == i {
                     let mut path_stack = [0; MAX_INSTRUCTION_STACK_DEPTH];
                     path_stack[0] = inner_tx.index;
                     let mut prev_height = 0;
+                    let missing_heights = if lacks_stack_heights(inner_tx) {
+                        stack_heights_from_logs(message, meta, inner_tx).unwrap_or_else(|| {
+                            log::warn!(
+                                "inner instructions without stack heights or matching logs in transaction {} at instruction {}, using stack height 2 for the whole group",
+                                transaction_metadata.signature,
+                                inner_tx.index,
+                            );
+                            vec![2; inner_tx.instructions.len()]
+                        })
+                    } else {
+                        Vec::new()
+                    };
 
-                    for inner_inst in &inner_tx.instructions {
-                        let stack_height = inner_inst.stack_height.unwrap_or(1) as usize;
+                    for (position, inner_inst) in inner_tx.instructions.iter().enumerate() {
+                        let stack_height = inner_inst
+                            .stack_height
+                            .or(missing_heights.get(position).copied());
+                        let Some(stack_height) = validated_stack_height(stack_height) else {
+                            log::warn!(
+                                "invalid inner instruction stack height ({:?}) in transaction {} at instruction {}, dropping the remaining inner instructions of this group",
+                                inner_inst.stack_height,
+                                transaction_metadata.signature,
+                                inner_tx.index,
+                            );
+                            break;
+                        };
+                        let Some(instruction) = build_instruction(
+                            account_keys,
+                            &inner_inst.instruction,
+                            &is_writable,
+                            &is_signer,
+                        ) else {
+                            log::warn!(
+                                "unresolvable account in transaction {} at instruction {}, dropping the remaining inner instructions of this group",
+                                transaction_metadata.signature,
+                                inner_tx.index,
+                            );
+                            break;
+                        };
+                        let sibling = &mut path_stack[stack_height - 1];
                         if stack_height > prev_height {
-                            path_stack[stack_height - 1] = 0;
+                            *sibling = 0;
+                        } else if let Some(next) = sibling.checked_add(1) {
+                            *sibling = next;
                         } else {
-                            path_stack[stack_height - 1] += 1;
+                            log::warn!(
+                                "more than 256 inner instructions under one parent in transaction {} at instruction {}, dropping the remaining inner instructions of this group",
+                                transaction_metadata.signature,
+                                inner_tx.index,
+                            );
+                            break;
                         }
 
                         result.push((
@@ -159,14 +219,9 @@ fn process_instructions<F1, F2>(
                                 transaction_metadata: transaction_metadata.clone(),
                                 stack_height: stack_height as u32,
                                 index: inner_tx.index as u32,
-                                absolute_path: path_stack[..stack_height].into(),
+                                absolute_path: path_stack[..stack_height].to_vec(),
                             },
-                            build_instruction(
-                                account_keys,
-                                &inner_inst.instruction,
-                                &is_writable,
-                                &is_signer,
-                            ),
+                            instruction,
                         ));
 
                         prev_height = stack_height;
@@ -177,166 +232,47 @@ fn process_instructions<F1, F2>(
     }
 }
 
+fn validated_stack_height(stack_height: Option<u32>) -> Option<usize> {
+    match stack_height {
+        Some(height) if (2..=MAX_INSTRUCTION_STACK_DEPTH as u32).contains(&height) => {
+            Some(height as usize)
+        }
+        _ => None,
+    }
+}
+
 fn build_instruction<F1, F2>(
     account_keys: &[Pubkey],
     instruction: &CompiledInstruction,
     is_writable: &F1,
     is_signer: &F2,
-) -> solana_instruction::Instruction
+) -> Option<solana_instruction::Instruction>
 where
     F1: Fn(&Pubkey, usize) -> bool,
     F2: Fn(&Pubkey, usize) -> bool,
 {
-    let program_id = *account_keys
-        .get(instruction.program_id_index as usize)
-        .unwrap_or(&Pubkey::default());
+    let program_id = *account_keys.get(instruction.program_id_index as usize)?;
 
-    let accounts = instruction
-        .accounts
-        .iter()
-        .filter_map(|account_idx| {
-            account_keys
-                .get(*account_idx as usize)
-                .map(|key| AccountMeta {
-                    pubkey: *key,
-                    is_writable: is_writable(key, *account_idx as usize),
-                    is_signer: is_signer(key, *account_idx as usize),
-                })
-        })
-        .collect();
-
-    solana_instruction::Instruction {
-        program_id,
-        accounts,
-        data: instruction.data.clone(),
-    }
-}
-
-/// Extracts account metadata from a compiled instruction and transaction
-/// message.
-///
-/// This function converts each account index within the instruction into an
-/// `AccountMeta` struct, providing details on account keys, signer status, and
-/// write permissions.
-///
-/// # Parameters
-///
-/// - `compiled_instruction`: The compiled instruction to extract accounts from.
-/// - `message`: The transaction message containing the account keys.
-///
-/// # Returns
-///
-/// A `CarbonResult<&[AccountMeta]>` containing
-/// metadata for each account involved in the instruction.
-///
-/// # Errors
-///
-/// Returns an error if any referenced account key is missing from the
-/// transaction.
-pub fn extract_account_metas(
-    compiled_instruction: &CompiledInstruction,
-    message: &VersionedMessage,
-) -> CarbonResult<Vec<AccountMeta>> {
-    log::trace!(
-        "extract_account_metas(compiled_instruction: {compiled_instruction:?}, message: {message:?})"
-    );
-    let mut accounts = Vec::<AccountMeta>::with_capacity(compiled_instruction.accounts.len());
-
-    for account_index in compiled_instruction.accounts.iter() {
+    let mut accounts = Vec::with_capacity(instruction.accounts.len());
+    for account_idx in &instruction.accounts {
+        let key = account_keys.get(*account_idx as usize)?;
         accounts.push(AccountMeta {
-            pubkey: *message
-                .static_account_keys()
-                .get(*account_index as usize)
-                .ok_or(Error::MissingAccountInTransaction)?,
-            is_signer: message.is_signer(*account_index as usize),
-            is_writable: message.is_maybe_writable(
-                *account_index as usize,
-                Some(
-                    &message
-                        .static_account_keys()
-                        .iter()
-                        .copied()
-                        .collect::<HashSet<_>>(),
-                ),
-            ),
+            pubkey: *key,
+            is_writable: is_writable(key, *account_idx as usize),
+            is_signer: is_signer(key, *account_idx as usize),
         });
     }
 
-    Ok(accounts)
+    Some(solana_instruction::Instruction {
+        program_id,
+        accounts,
+        data: instruction.data.clone(),
+    })
 }
 
-/// Unnests parsed instructions, producing an array of `(InstructionMetadata,
-/// DecodedInstruction<T>)` tuple
-///
-/// This function takes a vector of `ParsedInstruction` and unnests them into a
-/// vector of `(InstructionMetadata, DecodedInstruction<T>)` tuples.
-/// It recursively processes nested instructions, increasing the stack height
-/// for each level of nesting.
-///
-/// # Parameters
-///
-/// - `transaction_metadata`: The metadata of the transaction containing the
-///   instructions.
-/// - `instructions`: The vector of `ParsedInstruction` to be unnested.
-/// - `stack_height`: The current stack height.
-///
-/// # Returns
-///
-/// A vector of `(InstructionMetadata, DecodedInstruction<T>)` tuples
-/// representing the unnested instructions.
-pub fn unnest_parsed_instructions<T: InstructionDecoderCollection>(
-    transaction_metadata: Arc<TransactionMetadata>,
-    instructions: Vec<ParsedInstruction<T>>,
-    stack_height: u32,
-) -> Vec<(InstructionMetadata, DecodedInstruction<T>)> {
-    log::trace!("unnest_parsed_instructions(instructions: {instructions:?})");
-
-    let mut result = Vec::new();
-
-    for (ix_idx, parsed_instruction) in instructions.into_iter().enumerate() {
-        result.push((
-            InstructionMetadata {
-                transaction_metadata: transaction_metadata.clone(),
-                stack_height,
-                index: ix_idx as u32 + 1,
-                absolute_path: vec![],
-            },
-            parsed_instruction.instruction,
-        ));
-        result.extend(unnest_parsed_instructions(
-            transaction_metadata.clone(),
-            parsed_instruction.inner_instructions,
-            stack_height + 1,
-        ));
-    }
-
-    result
-}
-
-/// Converts UI transaction metadata into `TransactionStatusMeta`.
-///
-/// This function transforms the user interface format of transaction metadata
-/// into a more comprehensive `TransactionStatusMeta` structure suitable for
-/// backend processing.
-///
-/// # Parameters
-///
-/// - `meta_original`: The original UI format of transaction status metadata.
-///
-/// # Returns
-///
-/// A `CarbonResult<TransactionStatusMeta>` representing the full transaction
-/// status with nested instructions, token balances, and rewards.
-///
-/// # Notes
-///
-/// This function handles various metadata fields, including inner instructions,
-/// token balances, and rewards, providing a complete view of the transaction's
-/// effects.
 pub fn transaction_metadata_from_original_meta(
     meta_original: UiTransactionStatusMeta,
 ) -> CarbonResult<TransactionStatusMeta> {
-    log::trace!("transaction_metadata_from_original_meta(meta_original: {meta_original:?})");
     Ok(TransactionStatusMeta {
         status: meta_original.status.map_err(Into::into),
         fee: meta_original.fee,
@@ -347,41 +283,39 @@ pub fn transaction_metadata_from_original_meta(
                 .inner_instructions
                 .unwrap_or_else(std::vec::Vec::new)
                 .iter()
-                .map(|inner_instruction_group| InnerInstructions {
-                    index: inner_instruction_group.index,
-                    instructions: inner_instruction_group
-                        .instructions
-                        .iter()
-                        .map(|ui_instruction| match ui_instruction {
-                            UiInstruction::Compiled(compiled_ui_instruction) => {
-                                let decoded_data =
-                                    bs58::decode(compiled_ui_instruction.data.clone())
-                                        .into_vec()
-                                        .unwrap_or_else(|_| vec![]);
-                                InnerInstruction {
-                                    instruction: CompiledInstruction {
-                                        program_id_index: compiled_ui_instruction.program_id_index,
-                                        accounts: compiled_ui_instruction.accounts.clone(),
-                                        data: decoded_data,
-                                    },
-                                    stack_height: compiled_ui_instruction.stack_height,
+                .map(|inner_instruction_group| {
+                    Ok(InnerInstructions {
+                        index: inner_instruction_group.index,
+                        instructions: inner_instruction_group
+                            .instructions
+                            .iter()
+                            .map(|ui_instruction| {
+                                match ui_instruction {
+                                    UiInstruction::Compiled(compiled_ui_instruction) => {
+                                        let decoded_data =
+                                            bs58::decode(compiled_ui_instruction.data.clone())
+                                                .into_vec()
+                                                .unwrap_or_else(|_| vec![]);
+                                        Ok(InnerInstruction {
+                                            instruction: CompiledInstruction {
+                                                program_id_index: compiled_ui_instruction
+                                                    .program_id_index,
+                                                accounts: compiled_ui_instruction.accounts.clone(),
+                                                data: decoded_data,
+                                            },
+                                            stack_height: compiled_ui_instruction.stack_height,
+                                        })
+                                    }
+                                    _ => Err(Error::Custom(
+                                        "inner instructions are parsed; request base64 or json encoding"
+                                            .into(),
+                                    )),
                                 }
-                            }
-                            _ => {
-                                log::error!("Unsupported instruction type encountered");
-                                InnerInstruction {
-                                    instruction: CompiledInstruction {
-                                        program_id_index: 0,
-                                        accounts: vec![],
-                                        data: vec![],
-                                    },
-                                    stack_height: None,
-                                }
-                            }
-                        })
-                        .collect::<Vec<InnerInstruction>>(),
+                            })
+                            .collect::<CarbonResult<Vec<InnerInstruction>>>()?,
+                    })
                 })
-                .collect::<Vec<InnerInstructions>>(),
+                .collect::<CarbonResult<Vec<InnerInstructions>>>()?,
         ),
         log_messages: Some(
             meta_original
@@ -393,21 +327,14 @@ pub fn transaction_metadata_from_original_meta(
                 .pre_token_balances
                 .unwrap_or_else(std::vec::Vec::new)
                 .iter()
-                .filter_map(|transaction_token_balance| {
-                    if let (OptionSerializer::Some(owner), OptionSerializer::Some(program_id)) = (
-                        transaction_token_balance.owner.as_ref(),
-                        transaction_token_balance.program_id.as_ref(),
-                    ) {
-                        Some(TransactionTokenBalance {
-                            account_index: transaction_token_balance.account_index,
-                            mint: transaction_token_balance.mint.clone(),
-                            ui_token_amount: transaction_token_balance.ui_token_amount.clone(),
-                            owner: owner.to_string(),
-                            program_id: program_id.to_string(),
-                        })
-                    } else {
-                        None
-                    }
+                .map(|transaction_token_balance| TransactionTokenBalance {
+                    account_index: transaction_token_balance.account_index,
+                    mint: transaction_token_balance.mint.clone(),
+                    ui_token_amount: transaction_token_balance.ui_token_amount.clone(),
+                    owner: Option::from(transaction_token_balance.owner.clone())
+                        .unwrap_or_default(),
+                    program_id: Option::from(transaction_token_balance.program_id.clone())
+                        .unwrap_or_default(),
                 })
                 .collect::<Vec<TransactionTokenBalance>>(),
         ),
@@ -416,21 +343,14 @@ pub fn transaction_metadata_from_original_meta(
                 .post_token_balances
                 .unwrap_or_else(std::vec::Vec::new)
                 .iter()
-                .filter_map(|transaction_token_balance| {
-                    if let (OptionSerializer::Some(owner), OptionSerializer::Some(program_id)) = (
-                        transaction_token_balance.owner.as_ref(),
-                        transaction_token_balance.program_id.as_ref(),
-                    ) {
-                        Some(TransactionTokenBalance {
-                            account_index: transaction_token_balance.account_index,
-                            mint: transaction_token_balance.mint.clone(),
-                            ui_token_amount: transaction_token_balance.ui_token_amount.clone(),
-                            owner: owner.to_string(),
-                            program_id: program_id.to_string(),
-                        })
-                    } else {
-                        None
-                    }
+                .map(|transaction_token_balance| TransactionTokenBalance {
+                    account_index: transaction_token_balance.account_index,
+                    mint: transaction_token_balance.mint.clone(),
+                    ui_token_amount: transaction_token_balance.ui_token_amount.clone(),
+                    owner: Option::from(transaction_token_balance.owner.clone())
+                        .unwrap_or_default(),
+                    program_id: Option::from(transaction_token_balance.program_id.clone())
+                        .unwrap_or_default(),
                 })
                 .collect::<Vec<TransactionTokenBalance>>(),
         ),
@@ -445,6 +365,7 @@ pub fn transaction_metadata_from_original_meta(
                     post_balance: rewards.post_balance,
                     reward_type: rewards.reward_type,
                     commission: rewards.commission,
+                    commission_bps: rewards.commission_bps,
                 })
                 .collect::<Vec<Reward>>(),
         ),
@@ -470,10 +391,17 @@ pub fn transaction_metadata_from_original_meta(
         },
         return_data: meta_original
             .return_data
-            .map(|return_data| TransactionReturnData {
-                program_id: return_data.program_id.parse().unwrap_or_default(),
-                data: return_data.data.0.as_bytes().to_vec(),
-            }),
+            .map(|return_data| -> CarbonResult<TransactionReturnData> {
+                Ok(TransactionReturnData {
+                    program_id: return_data.program_id.parse().unwrap_or_default(),
+                    data: base64::Engine::decode(
+                        &base64::engine::general_purpose::STANDARD,
+                        return_data.data.0,
+                    )
+                    .map_err(|e| Error::Custom(format!("Invalid return data: {e}")))?,
+                })
+            })
+            .transpose()?,
         compute_units_consumed: meta_original
             .compute_units_consumed
             .map(|compute_unit_consumed| compute_unit_consumed)
@@ -493,6 +421,7 @@ mod tests {
         solana_message::{
             legacy::Message,
             v0::{self, MessageAddressTableLookup},
+            v1::{self, TransactionConfig},
             MessageHeader,
         },
         solana_signature::Signature,
@@ -731,6 +660,7 @@ mod tests {
             index: Some(0),
             block_time: Some(123),
             block_hash: Hash::from_str("9bit9vXNX9HyHwL89aGDNmk3vbyAM96nvb6F4SaoM1CU").ok(),
+            bank_id: None,
         };
         let transaction_metadata = transaction_update
             .clone()
@@ -751,6 +681,433 @@ mod tests {
         assert_eq!(nested_instructions[0].inner_instructions.len(), 0);
         assert_eq!(nested_instructions[1].inner_instructions.len(), 4);
         assert_eq!(nested_instructions[2].inner_instructions.len(), 0);
+    }
+
+    #[test]
+    fn test_extract_instructions_skips_inner_group_after_invalid_stack_height() {
+        let build_update = |stack_heights: Vec<Option<u32>>| {
+            let payer = Pubkey::new_unique();
+            let program = Pubkey::new_unique();
+            let instruction = CompiledInstruction {
+                program_id_index: 1,
+                accounts: vec![0],
+                data: vec![],
+            };
+            TransactionUpdate {
+                signature: Signature::default(),
+                transaction: VersionedTransaction {
+                    signatures: vec![Signature::default()],
+                    message: VersionedMessage::Legacy(Message {
+                        header: MessageHeader::default(),
+                        account_keys: vec![payer, program],
+                        recent_blockhash: Hash::default(),
+                        instructions: vec![instruction.clone()],
+                    }),
+                },
+                meta: TransactionStatusMeta {
+                    inner_instructions: Some(vec![InnerInstructions {
+                        index: 0,
+                        instructions: stack_heights
+                            .into_iter()
+                            .map(|stack_height| InnerInstruction {
+                                instruction: instruction.clone(),
+                                stack_height,
+                            })
+                            .collect(),
+                    }]),
+                    ..Default::default()
+                },
+                is_vote: false,
+                slot: 1,
+                index: None,
+                block_time: None,
+                block_hash: None,
+                bank_id: None,
+            }
+        };
+        let extract = |stack_heights: Vec<Option<u32>>| {
+            extract_instructions_with_metadata(
+                &Arc::new(TransactionMetadata::default()),
+                &build_update(stack_heights),
+            )
+            .expect("extract instructions with metadata")
+        };
+
+        assert_eq!(extract(vec![None]).len(), 2);
+        assert_eq!(extract(vec![None, Some(2)]).len(), 1);
+        assert_eq!(extract(vec![Some(1)]).len(), 1);
+        assert_eq!(
+            extract(vec![Some(MAX_INSTRUCTION_STACK_DEPTH as u32 + 1)]).len(),
+            1
+        );
+        assert_eq!(extract(vec![Some(2)]).len(), 2);
+        assert_eq!(
+            extract(vec![Some(MAX_INSTRUCTION_STACK_DEPTH as u32)]).len(),
+            2
+        );
+
+        let partial = extract(vec![Some(2), None, Some(2)]);
+        assert_eq!(partial.len(), 2);
+        assert_eq!(partial[0].0.absolute_path, vec![0]);
+        assert_eq!(partial[1].0.absolute_path, vec![0, 0]);
+    }
+
+    fn update_without_stack_heights(
+        programs: &[Pubkey],
+        top_level: &[u8],
+        groups: &[(u8, &[u8])],
+        logs: Option<Vec<String>>,
+    ) -> TransactionUpdate {
+        let instruction = |program_id_index: u8| CompiledInstruction {
+            program_id_index,
+            accounts: vec![],
+            data: vec![],
+        };
+        TransactionUpdate {
+            signature: Signature::default(),
+            transaction: VersionedTransaction {
+                signatures: vec![Signature::default()],
+                message: VersionedMessage::Legacy(Message {
+                    header: MessageHeader::default(),
+                    account_keys: programs.to_vec(),
+                    recent_blockhash: Hash::default(),
+                    instructions: top_level.iter().copied().map(instruction).collect(),
+                }),
+            },
+            meta: TransactionStatusMeta {
+                inner_instructions: Some(
+                    groups
+                        .iter()
+                        .map(|(index, programs)| InnerInstructions {
+                            index: *index,
+                            instructions: programs
+                                .iter()
+                                .map(|program| InnerInstruction {
+                                    instruction: instruction(*program),
+                                    stack_height: None,
+                                })
+                                .collect(),
+                        })
+                        .collect(),
+                ),
+                log_messages: logs,
+                ..Default::default()
+            },
+            is_vote: false,
+            slot: 1,
+            index: None,
+            block_time: None,
+            block_hash: None,
+            bank_id: None,
+        }
+    }
+
+    fn extracted_paths(update: &TransactionUpdate) -> Vec<Vec<u8>> {
+        extract_instructions_with_metadata(&Arc::new(TransactionMetadata::default()), update)
+            .expect("extract instructions with metadata")
+            .into_iter()
+            .map(|(metadata, _)| {
+                assert_eq!(metadata.stack_height as usize, metadata.absolute_path.len());
+                metadata.absolute_path
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_extract_instructions_takes_missing_stack_heights_from_logs() {
+        let precompile = Pubkey::from_str_const("Ed25519SigVerify111111111111111111111111111");
+        let [router, swap, token, loader] = [(); 4].map(|_| Pubkey::new_unique());
+        let groups: [(u8, &[u8]); 3] = [(1, &[4]), (2, &[2, 3, 3, 3]), (3, &[2, 3])];
+        let invoke = |program: Pubkey, depth: u8| format!("Program {program} invoke [{depth}]");
+        let logs = [
+            invoke(swap, 2),
+            invoke(router, 1),
+            invoke(router, 1),
+            invoke(swap, 2),
+            invoke(token, 3),
+            "Program log: invoke [1]".to_string(),
+            invoke(token, 3),
+            invoke(token, 2),
+            invoke(router, 1),
+            invoke(swap, 2),
+            invoke(token, 3),
+        ];
+        let paths = |logs: Option<Vec<String>>| {
+            extracted_paths(&update_without_stack_heights(
+                &[precompile, router, swap, token, loader],
+                &[0, 1, 1, 1],
+                &groups,
+                logs,
+            ))
+        };
+
+        assert_eq!(
+            paths(Some(logs.to_vec())),
+            vec![
+                vec![0],
+                vec![1],
+                vec![1, 0],
+                vec![2],
+                vec![2, 0],
+                vec![2, 0, 0],
+                vec![2, 0, 1],
+                vec![2, 1],
+                vec![3],
+                vec![3, 0],
+                vec![3, 0, 0],
+            ]
+        );
+
+        let flat = vec![
+            vec![0],
+            vec![1],
+            vec![1, 0],
+            vec![2],
+            vec![2, 0],
+            vec![2, 1],
+            vec![2, 2],
+            vec![2, 3],
+            vec![3],
+            vec![3, 0],
+            vec![3, 1],
+        ];
+        let truncated = [&logs[..5], &["Log truncated".to_string()]].concat();
+        let other_programs = logs.map(|log| log.replace(&token.to_string(), &swap.to_string()));
+        assert_eq!(paths(None), flat);
+        assert_eq!(paths(Some(truncated)), flat);
+        assert_eq!(paths(Some(other_programs.to_vec())), flat);
+    }
+
+    #[test]
+    fn test_extract_instructions_stops_at_256_inner_instructions_under_one_parent() {
+        let update =
+            update_without_stack_heights(&[Pubkey::new_unique()], &[0], &[(0, &[0; 300])], None);
+
+        let paths = extracted_paths(&update);
+
+        assert_eq!(paths.len(), 257);
+        assert_eq!(paths.iter().collect::<HashSet<_>>().len(), 257);
+    }
+
+    #[test]
+    fn test_transaction_metadata_from_original_meta_rejects_parsed_inner_instructions() {
+        let meta: UiTransactionStatusMeta = serde_json::from_value(serde_json::json!({
+            "err": null,
+            "status": { "Ok": null },
+            "fee": 5000,
+            "preBalances": [],
+            "postBalances": [],
+            "innerInstructions": [{
+                "index": 0,
+                "instructions": [{
+                    "program": "spl-memo",
+                    "programId": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+                    "parsed": "gm",
+                    "stackHeight": 2
+                }]
+            }]
+        }))
+        .expect("deserialize meta");
+
+        assert!(matches!(
+            transaction_metadata_from_original_meta(meta),
+            Err(Error::Custom(message)) if message.contains("inner instructions are parsed")
+        ));
+    }
+
+    #[test]
+    fn test_extract_instructions_skips_instructions_with_unresolvable_accounts() {
+        let instruction = |program_id_index: u8, accounts: Vec<u8>| CompiledInstruction {
+            program_id_index,
+            accounts,
+            data: vec![],
+        };
+        let transaction_update = TransactionUpdate {
+            signature: Signature::default(),
+            transaction: VersionedTransaction {
+                signatures: vec![Signature::default()],
+                message: VersionedMessage::Legacy(Message {
+                    header: MessageHeader::default(),
+                    account_keys: vec![Pubkey::new_unique(), Pubkey::new_unique()],
+                    recent_blockhash: Hash::default(),
+                    instructions: vec![
+                        instruction(1, vec![0]),
+                        instruction(1, vec![0, 9, 0]),
+                        instruction(9, vec![0]),
+                        instruction(1, vec![0]),
+                    ],
+                }),
+            },
+            meta: TransactionStatusMeta {
+                inner_instructions: Some(vec![InnerInstructions {
+                    index: 0,
+                    instructions: [vec![0], vec![9], vec![0]]
+                        .into_iter()
+                        .map(|accounts| InnerInstruction {
+                            instruction: instruction(1, accounts),
+                            stack_height: Some(2),
+                        })
+                        .collect(),
+                }]),
+                ..Default::default()
+            },
+            is_vote: false,
+            slot: 1,
+            index: None,
+            block_time: None,
+            block_hash: None,
+            bank_id: None,
+        };
+
+        let extracted = extract_instructions_with_metadata(
+            &Arc::new(TransactionMetadata::default()),
+            &transaction_update,
+        )
+        .expect("extract instructions with metadata");
+
+        let paths: Vec<_> = extracted
+            .iter()
+            .map(|(metadata, _)| metadata.absolute_path.clone())
+            .collect();
+        assert_eq!(paths, vec![vec![0], vec![0, 0], vec![3]]);
+    }
+
+    #[test]
+    fn test_extract_instructions_v1_preserves_config_and_resolves_inline_accounts() {
+        let payer = Pubkey::new_unique();
+        let readonly_signer = Pubkey::new_unique();
+        let writable_account = Pubkey::new_unique();
+        let readonly_account = Pubkey::new_unique();
+        let program = Pubkey::new_unique();
+        let config = TransactionConfig::empty()
+            .with_priority_fee(42)
+            .with_compute_unit_limit(500_000)
+            .with_loaded_accounts_data_size_limit(64 * 1024)
+            .with_heap_size(64 * 1024);
+        let top_level_instruction = CompiledInstruction {
+            program_id_index: 4,
+            accounts: vec![0, 1, 2, 3],
+            data: vec![1, 2, 3],
+        };
+        let inner_instruction = CompiledInstruction {
+            program_id_index: 4,
+            accounts: vec![2, 3, 1],
+            data: vec![4, 5, 6],
+        };
+        let transaction_update = TransactionUpdate {
+            signature: Signature::default(),
+            transaction: VersionedTransaction {
+                signatures: vec![Signature::default(), Signature::default()],
+                message: VersionedMessage::V1(v1::Message::new(
+                    MessageHeader {
+                        num_required_signatures: 2,
+                        num_readonly_signed_accounts: 1,
+                        num_readonly_unsigned_accounts: 2,
+                    },
+                    config,
+                    Hash::default(),
+                    vec![
+                        payer,
+                        readonly_signer,
+                        writable_account,
+                        readonly_account,
+                        program,
+                    ],
+                    vec![top_level_instruction],
+                )),
+            },
+            meta: TransactionStatusMeta {
+                inner_instructions: Some(vec![InnerInstructions {
+                    index: 0,
+                    instructions: vec![InnerInstruction {
+                        instruction: inner_instruction,
+                        stack_height: Some(2),
+                    }],
+                }]),
+                ..Default::default()
+            },
+            is_vote: false,
+            slot: 1,
+            index: Some(0),
+            block_time: None,
+            block_hash: None,
+            bank_id: None,
+        };
+        let transaction_metadata: TransactionMetadata = transaction_update
+            .clone()
+            .try_into()
+            .expect("transaction metadata");
+
+        assert_eq!(transaction_metadata.fee_payer, payer);
+        let VersionedMessage::V1(metadata_message) = &transaction_metadata.message else {
+            panic!("expected V1 transaction metadata");
+        };
+        assert_eq!(metadata_message.config, config);
+
+        let instructions = extract_instructions_with_metadata(
+            &Arc::new(transaction_metadata),
+            &transaction_update,
+        )
+        .expect("extract V1 instructions with metadata");
+
+        assert_eq!(instructions.len(), 2);
+
+        let (top_level_metadata, top_level) = &instructions[0];
+        assert_eq!(top_level_metadata.stack_height, 1);
+        assert_eq!(top_level_metadata.absolute_path, vec![0]);
+        assert_eq!(top_level.program_id, program);
+        assert_eq!(top_level.data, vec![1, 2, 3]);
+        assert_eq!(
+            top_level.accounts,
+            vec![
+                AccountMeta {
+                    pubkey: payer,
+                    is_signer: true,
+                    is_writable: true,
+                },
+                AccountMeta {
+                    pubkey: readonly_signer,
+                    is_signer: true,
+                    is_writable: false,
+                },
+                AccountMeta {
+                    pubkey: writable_account,
+                    is_signer: false,
+                    is_writable: true,
+                },
+                AccountMeta {
+                    pubkey: readonly_account,
+                    is_signer: false,
+                    is_writable: false,
+                },
+            ]
+        );
+
+        let (inner_metadata, inner) = &instructions[1];
+        assert_eq!(inner_metadata.stack_height, 2);
+        assert_eq!(inner_metadata.absolute_path, vec![0, 0]);
+        assert_eq!(inner.program_id, program);
+        assert_eq!(inner.data, vec![4, 5, 6]);
+        assert_eq!(
+            inner.accounts,
+            vec![
+                AccountMeta {
+                    pubkey: writable_account,
+                    is_signer: false,
+                    is_writable: true,
+                },
+                AccountMeta {
+                    pubkey: readonly_account,
+                    is_signer: false,
+                    is_writable: false,
+                },
+                AccountMeta {
+                    pubkey: readonly_signer,
+                    is_signer: true,
+                    is_writable: false,
+                },
+            ]
+        );
     }
 
     #[test]
@@ -1161,6 +1518,7 @@ mod tests {
             index: Some(0),
             block_time: Some(123),
             block_hash: None,
+            bank_id: None,
         };
         let transaction_metadata = transaction_update
             .clone()
@@ -1181,5 +1539,103 @@ mod tests {
         assert_eq!(nested_instructions[1].inner_instructions.len(), 0);
         assert_eq!(nested_instructions[2].inner_instructions.len(), 0);
         assert_eq!(nested_instructions[3].inner_instructions.len(), 2);
+    }
+
+    #[test]
+    fn test_transaction_metadata_from_original_meta_keeps_token_balances_without_owner_or_program_id(
+    ) {
+        let meta: UiTransactionStatusMeta = serde_json::from_value(serde_json::json!({
+            "err": null,
+            "status": { "Ok": null },
+            "fee": 5000,
+            "preBalances": [],
+            "postBalances": [],
+            "preTokenBalances": [{
+                "accountIndex": 8,
+                "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                "uiTokenAmount": {
+                    "amount": "20265968972348",
+                    "decimals": 6,
+                    "uiAmount": 20265968.972348,
+                    "uiAmountString": "20265968.972348"
+                }
+            }],
+            "postTokenBalances": [{
+                "accountIndex": 1,
+                "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                "owner": "61o5FKQ7h2BFB1SVVBXqtiGy4oAy2wcNuDXoxUdAYWQq",
+                "uiTokenAmount": {
+                    "amount": "5563807750",
+                    "decimals": 6,
+                    "uiAmount": 5563.80775,
+                    "uiAmountString": "5563.80775"
+                }
+            }]
+        }))
+        .expect("deserialize meta");
+
+        let tx_meta = transaction_metadata_from_original_meta(meta)
+            .expect("transaction metadata from original meta");
+
+        assert_eq!(
+            tx_meta.pre_token_balances,
+            Some(vec![TransactionTokenBalance {
+                account_index: 8,
+                mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v".to_owned(),
+                ui_token_amount: UiTokenAmount {
+                    ui_amount: Some(20265968.972348),
+                    decimals: 6,
+                    amount: "20265968972348".to_owned(),
+                    ui_amount_string: "20265968.972348".to_owned(),
+                },
+                owner: String::new(),
+                program_id: String::new(),
+            }])
+        );
+        assert_eq!(
+            tx_meta.post_token_balances,
+            Some(vec![TransactionTokenBalance {
+                account_index: 1,
+                mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v".to_owned(),
+                ui_token_amount: UiTokenAmount {
+                    ui_amount: Some(5563.80775),
+                    decimals: 6,
+                    amount: "5563807750".to_owned(),
+                    ui_amount_string: "5563.80775".to_owned(),
+                },
+                owner: "61o5FKQ7h2BFB1SVVBXqtiGy4oAy2wcNuDXoxUdAYWQq".to_owned(),
+                program_id: String::new(),
+            }])
+        );
+    }
+
+    #[test]
+    fn test_transaction_metadata_from_original_meta_decodes_return_data() {
+        let meta = |data: &str| -> UiTransactionStatusMeta {
+            serde_json::from_value(serde_json::json!({
+                "err": null,
+                "status": { "Ok": null },
+                "fee": 5000,
+                "preBalances": [],
+                "postBalances": [],
+                "returnData": {
+                    "programId": "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4",
+                    "data": [data, "base64"]
+                }
+            }))
+            .expect("deserialize meta")
+        };
+
+        let tx_meta = transaction_metadata_from_original_meta(meta("lX/yAgAAAAA="))
+            .expect("transaction metadata from original meta");
+
+        assert_eq!(
+            tx_meta.return_data,
+            Some(TransactionReturnData {
+                program_id: Pubkey::from_str_const("JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"),
+                data: vec![149, 127, 242, 2, 0, 0, 0, 0],
+            })
+        );
+        assert!(transaction_metadata_from_original_meta(meta("not base64")).is_err());
     }
 }

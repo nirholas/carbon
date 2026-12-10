@@ -123,7 +123,7 @@ impl carbon_core::postgres::operations::Insert for TokenRow {
 impl carbon_core::postgres::operations::Upsert for TokenRow {
     async fn upsert(&self, pool: &sqlx::PgPool) -> carbon_core::error::CarbonResult<()> {
         sqlx::query(
-            r#"INSERT INTO token_account (
+            r#"INSERT INTO token_account AS stored (
                 "mint",
                 "owner",
                 "amount",
@@ -149,6 +149,8 @@ impl carbon_core::postgres::operations::Upsert for TokenRow {
                 "close_authority" = EXCLUDED."close_authority",
                 "extensions" = EXCLUDED."extensions",
                 __slot = EXCLUDED.__slot
+            WHERE EXCLUDED.__slot >= stored.__slot
+                OR EXCLUDED.__slot IS NULL OR stored.__slot IS NULL
             "#,
         )
         .bind(self.mint)
@@ -188,7 +190,7 @@ impl carbon_core::postgres::operations::Delete for TokenRow {
 }
 
 #[async_trait::async_trait]
-impl carbon_core::postgres::operations::LookUp for TokenRow {
+impl carbon_core::postgres::operations::Lookup for TokenRow {
     type Key = carbon_core::postgres::primitives::Pubkey;
 
     async fn lookup(

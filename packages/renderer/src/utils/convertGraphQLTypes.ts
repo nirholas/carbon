@@ -1,6 +1,7 @@
-import { TypeNode, isNode } from '@codama/nodes';
+import { TypeNode, isNode, numberTypeNode, optionTypeNode } from '@codama/nodes';
 import { visit } from '@codama/visitors-core';
 import { getPostgresTypeManifestVisitor, PostgresTypeManifest } from '../getPostgresTypeManifestVisitor';
+import { optionalNumberNewtypeFormat, sizePrefixNewtype } from './helpers';
 /*
 GraphQL conversion rules (Rust → GraphQL values):
 
@@ -28,7 +29,13 @@ function handleBooleanTypeConversion(fieldAccess: string, isJson: boolean, isOpt
 }
 
 function isBooleanTypeAlias(typeName: string): boolean {
-    return typeName.toLowerCase().includes('bool');
+    const lowerName = typeName.toLowerCase();
+    return lowerName === 'bool' || lowerName === 'boolean';
+}
+
+// Newtype wrapping bool (e.g. OptionBool): .0 for direct access, .0.0 when wrapped in Json<T>.
+function isOptionalBoolNewtype(typeName: string): boolean {
+    return typeName.toLowerCase() === 'optionbool';
 }
 
 function requiresClosureForPrimitive(funcRef: string, innerExpr: string, param: string): boolean {
@@ -36,6 +43,9 @@ function requiresClosureForPrimitive(funcRef: string, innerExpr: string, param: 
 }
 
 function shortenFunctionReference(funcRef: string): string {
+    if (funcRef.includes('carbon_core::graphql::primitives::')) {
+        return funcRef;
+    }
     const graphqlPrimitives = ['Pubkey', 'U8', 'U32', 'I64', 'U64', 'I128', 'U128'];
     for (const primitive of graphqlPrimitives) {
         if (funcRef.endsWith(`::${primitive}`) || funcRef === primitive) {
@@ -51,6 +61,10 @@ function buildOptionMapExpression(fieldAccess: string, innerExpr: string, param:
     }
     if (innerExpr.includes(`*${param}`)) {
         return `${fieldAccess}.map(|${param}| ${innerExpr})`;
+    }
+
+    if (innerExpr === `${param}.into()`) {
+        return `${fieldAccess}.map(|${param}| ${param}.into())`;
     }
 
     const funcRef = extractFunctionReference(innerExpr, param);
@@ -195,7 +209,9 @@ export function buildConversionFromOriginal(typeNode: TypeNode, fieldAccess: str
     }
 
     if (isNode(typeNode, 'sizePrefixTypeNode')) {
-        return buildConversionFromOriginal(typeNode.type, fieldAccess);
+        // A newtype carries the odd prefix width; unwrap it to the plain value.
+        const suffix = sizePrefixNewtype(typeNode) ? '.0' : '';
+        return buildConversionFromOriginal(typeNode.type, `${fieldAccess}${suffix}`);
     }
 
     if (isNode(typeNode, 'remainderOptionTypeNode')) {
@@ -203,13 +219,9 @@ export function buildConversionFromOriginal(typeNode: TypeNode, fieldAccess: str
         return buildOptionMapExpression(fieldAccess, innerExpr, 'v');
     }
 
+    // `ZeroableOptionPubkey` newtype wraps the `Option`.
     if (isNode(typeNode, 'zeroableOptionTypeNode')) {
-        const innerExpr = buildConversionFromOriginal(typeNode.item, 'v');
-        const convertedExpr = innerExpr === 'v' ? 'v.into()' : innerExpr;
-        if (convertedExpr !== 'v.into()') {
-            return buildOptionMapExpression(fieldAccess, convertedExpr, 'v');
-        }
-        return `${fieldAccess}.map(|v| ${convertedExpr})`;
+        return buildConversionFromOriginal(optionTypeNode(typeNode.item), `${fieldAccess}.0`);
     }
 
     if (isNode(typeNode, 'hiddenPrefixTypeNode')) {
@@ -222,17 +234,30 @@ export function buildConversionFromOriginal(typeNode: TypeNode, fieldAccess: str
 
     if (isNode(typeNode, 'definedTypeLinkNode')) {
         const typeName = typeNode.name.toLowerCase();
+        if (isOptionalBoolNewtype(typeName)) {
+            return `${fieldAccess}.0`; // unwrap newtype: OptionBool(bool) -> bool
+        }
+        const optionalNumberFormat = optionalNumberNewtypeFormat(typeName);
+        if (optionalNumberFormat) {
+            return buildConversionFromOriginal(numberTypeNode(optionalNumberFormat), `${fieldAccess}.0`);
+        }
         if (isBooleanTypeAlias(typeName)) {
             return fieldAccess;
         }
-        if (typeName.includes('decrypt') || typeName.includes('cipher') || typeName.includes('elgamal')) {
+        if (isEncryptedBytesType(typeName)) {
             return `${fieldAccess}.0.into_iter().map(carbon_core::graphql::primitives::U8).collect()`;
+        }
+        if (typeName === 'epoch' || typeName === 'slot') {
+            return `carbon_core::graphql::primitives::U64(${fieldAccess})`;
+        }
+        if (typeName === 'unixtimestamp' || typeName === 'unixtimestampms') {
+            return `carbon_core::graphql::primitives::I64(${fieldAccess})`;
         }
         return `${fieldAccess}.into()`;
     }
 
     if (isNode(typeNode, 'tupleTypeNode') || isNode(typeNode, 'mapTypeNode') || isNode(typeNode, 'setTypeNode')) {
-        return `carbon_core::graphql::primitives::Json(serde_json::to_value(&${fieldAccess}).unwrap_or(serde_json::Value::Null))`;
+        return `carbon_core::graphql::primitives::Json(serde_json::to_value(${fieldAccess}).unwrap_or(serde_json::Value::Null))`;
     }
 
     return fieldAccess;
@@ -328,15 +353,51 @@ export function buildConversionFromPostgresRow(typeNode: TypeNode, fieldAccess: 
     }
 
     if (isNode(typeNode, 'arrayTypeNode')) {
-        // Special case: Vec<u8> should be treated like bytes
+        // Special case: Vec<u8> arrays from Postgres
+        // Postgres has Vec<postgres::primitives::U8> where U8(i16), need to convert to Vec<graphql::primitives::U8> where U8(u8)
         if (isNode(typeNode.item, 'numberTypeNode') && typeNode.item.format === 'u8') {
-            return `${fieldAccess}.into_iter().map(carbon_core::graphql::primitives::U8).collect()`;
+            // Check if this is stored as JSONB (Json<Vec<u8>>)
+            const postgresManifest = visit(typeNode, getPostgresTypeManifestVisitor()) as PostgresTypeManifest;
+            const isJson = (postgresManifest.postgresColumnType || '').toUpperCase().startsWith('JSONB');
+            if (isJson) {
+                // Json<Vec<u8>> → Vec<U8>
+                return `${fieldAccess}.0.into_iter().map(carbon_core::graphql::primitives::U8).collect()`;
+            }
+            return `${fieldAccess}.into_iter().map(|x| carbon_core::graphql::primitives::U8((*x) as u8)).collect()`;
         }
 
-        if (isNode(typeNode.item, 'arrayTypeNode')) {
-            const innerItemType = typeNode.item.item;
+        // Unwrap sizePrefixTypeNode to get the actual inner type
+        let actualItem = typeNode.item;
+        if (isNode(actualItem, 'sizePrefixTypeNode')) {
+            actualItem = actualItem.type;
+        }
+
+        // Special case: Vec<Vec<u8>> represented as Vec<SizePrefix<Bytes>>
+        if (isNode(actualItem, 'bytesTypeNode')) {
+            // Check if this is stored as JSONB (Json<Vec<Vec<u8>>>)
+            const postgresManifest = visit(typeNode, getPostgresTypeManifestVisitor()) as PostgresTypeManifest;
+            const isJson = (postgresManifest.postgresColumnType || '').toUpperCase().startsWith('JSONB');
+
+            if (isJson) {
+                // Json<Vec<Vec<u8>>> → Vec<Vec<U8>>
+                return `${fieldAccess}.0.into_iter().map(|item| item.into_iter().map(carbon_core::graphql::primitives::U8).collect()).collect()`;
+            }
+            // Vec<Vec<u8>> → Vec<Vec<U8>> (not JSON-stored)
+            return `${fieldAccess}.into_iter().map(|item| item.into_iter().map(carbon_core::graphql::primitives::U8).collect()).collect()`;
+        }
+
+        if (isNode(actualItem, 'arrayTypeNode')) {
+            const innerItemType = actualItem.item;
             let innerItemExpr: string;
-            if (isNode(innerItemType, 'numberTypeNode')) {
+
+            // Check if this is stored as JSONB (Json<Vec<Vec<...>>>)
+            const postgresManifest = visit(typeNode, getPostgresTypeManifestVisitor()) as PostgresTypeManifest;
+            const isJson = (postgresManifest.postgresColumnType || '').toUpperCase().startsWith('JSONB');
+
+            // Special case for Vec<Vec<u8>> - need to convert u8 to U8
+            if (isNode(innerItemType, 'numberTypeNode') && innerItemType.format === 'u8') {
+                innerItemExpr = `carbon_core::graphql::primitives::U8(item)`;
+            } else if (isNode(innerItemType, 'numberTypeNode')) {
                 const postgresManifest = visit(innerItemType, getPostgresTypeManifestVisitor()) as PostgresTypeManifest;
                 const postgresType = postgresManifest.sqlxType;
                 switch (innerItemType.format) {
@@ -372,11 +433,27 @@ export function buildConversionFromPostgresRow(typeNode: TypeNode, fieldAccess: 
                     innerItemExpr = tempExpr;
                 }
             }
-            return `${fieldAccess}.0.into_iter().map(|item| item.into_iter().map(|item| ${innerItemExpr}).collect()).collect()`;
+
+            // If stored as JSONB, unwrap .0 first
+            if (isJson) {
+                return `${fieldAccess}.0.into_iter().map(|item| item.into_iter().map(|item| ${innerItemExpr}).collect()).collect()`;
+            }
+            return `${fieldAccess}.into_iter().map(|item| item.into_iter().map(|item| ${innerItemExpr}).collect()).collect()`;
         }
+        if (isNode(actualItem, 'fixedSizeTypeNode')) {
+            const postgresManifest = visit(typeNode, getPostgresTypeManifestVisitor()) as PostgresTypeManifest;
+            const isJson = (postgresManifest.postgresColumnType || '').toUpperCase().startsWith('JSONB');
+            const prefix = isJson ? `${fieldAccess}.0` : fieldAccess;
+            if (isNode(actualItem.type, 'bytesTypeNode')) {
+                return `${prefix}.into_iter().map(|item| item.into_iter().map(carbon_core::graphql::primitives::U8).collect()).collect()`;
+            }
+            const innerExpr = buildConversionFromOriginal(actualItem.type, 'inner_item');
+            return `${prefix}.into_iter().map(|item| item.into_iter().map(|inner_item| ${innerExpr}).collect()).collect()`;
+        }
+
         if (isNode(typeNode.item, 'definedTypeLinkNode')) {
             if (fieldAccess.includes('.0')) {
-                return `${fieldAccess}.as_ref().clone().into_iter().map(|item| item.into()).collect()`;
+                return `${fieldAccess}.clone().into_iter().map(|item| item.into()).collect()`;
             }
             return `${fieldAccess}.0.into_iter().map(|item| item.into()).collect()`;
         }
@@ -398,6 +475,19 @@ export function buildConversionFromPostgresRow(typeNode: TypeNode, fieldAccess: 
     if (isNode(typeNode, 'fixedSizeTypeNode')) {
         if (isNode(typeNode.type, 'bytesTypeNode')) {
             return `${fieldAccess}.into_iter().map(carbon_core::graphql::primitives::U8).collect()`;
+        }
+        const postgresManifest = visit(typeNode, getPostgresTypeManifestVisitor()) as PostgresTypeManifest;
+        const isJson = (postgresManifest.postgresColumnType || '').toUpperCase().startsWith('JSONB');
+        if (isJson) {
+            const innerExpr = buildConversionFromOriginal(typeNode.type, 'item');
+            if (innerExpr === 'item') {
+                return `${fieldAccess}.0.to_vec()`;
+            }
+            const funcRef = extractFunctionReference(innerExpr, 'item');
+            if (funcRef) {
+                return `${fieldAccess}.0.into_iter().map(${funcRef}).collect()`;
+            }
+            return `${fieldAccess}.0.into_iter().map(|item| ${innerExpr}).collect()`;
         }
         const innerExpr = buildConversionFromPostgresRow(typeNode.type, 'item');
         if ((innerExpr === 'item' || innerExpr === '*item') && !isNode(typeNode.type, 'publicKeyTypeNode')) {
@@ -422,37 +512,9 @@ export function buildConversionFromPostgresRow(typeNode: TypeNode, fieldAccess: 
         return `${fieldAccess}.map(|v| ${innerExpr})`;
     }
 
+    // The row column is already a plain `Option`.
     if (isNode(typeNode, 'zeroableOptionTypeNode')) {
-        const postgresManifest = visit(typeNode.item, getPostgresTypeManifestVisitor()) as PostgresTypeManifest;
-        const isJson = (postgresManifest.postgresColumnType || '').toUpperCase().startsWith('JSONB');
-
-        if (isJson) {
-            if (isNode(typeNode.item, 'booleanTypeNode')) {
-                return handleBooleanTypeConversion(fieldAccess, true, false);
-            }
-            if (isNode(typeNode.item, 'publicKeyTypeNode')) {
-                return `carbon_core::graphql::primitives::Pubkey(${fieldAccess}.0)`;
-            }
-            if (isNode(typeNode.item, 'arrayTypeNode') && isNode(typeNode.item.item, 'definedTypeLinkNode')) {
-                const innerExpr = buildConversionFromPostgresRow(typeNode.item, `${fieldAccess}.0.clone()`);
-                return innerExpr;
-            }
-            const innerExpr = buildConversionFromPostgresRow(typeNode.item, `${fieldAccess}.0`);
-            return innerExpr;
-        } else {
-            if (isNode(typeNode.item, 'publicKeyTypeNode')) {
-                return `${fieldAccess}.map(|v| carbon_core::graphql::primitives::Pubkey(v.0))`;
-            }
-            if (isNode(typeNode.item, 'booleanTypeNode')) {
-                return handleBooleanTypeConversion(fieldAccess, false, true);
-            }
-            if (isNode(typeNode.item, 'arrayTypeNode') && isNode(typeNode.item.item, 'definedTypeLinkNode')) {
-                const innerExpr = buildConversionFromPostgresRow(typeNode.item, 'v.0.clone()');
-                return `${fieldAccess}.map(|v| ${innerExpr})`;
-            }
-            const innerExpr = buildConversionFromPostgresRow(typeNode.item, 'v');
-            return buildOptionMapExpression(fieldAccess, innerExpr, 'v');
-        }
+        return buildConversionFromPostgresRow(optionTypeNode(typeNode.item), fieldAccess);
     }
 
     if (isNode(typeNode, 'hiddenPrefixTypeNode')) {
@@ -461,24 +523,44 @@ export function buildConversionFromPostgresRow(typeNode: TypeNode, fieldAccess: 
 
     if (isNode(typeNode, 'definedTypeLinkNode')) {
         const typeName = typeNode.name.toLowerCase();
-        if (typeName.includes('decrypt') || typeName.includes('cipher') || typeName.includes('elgamal')) {
+        if (isEncryptedBytesType(typeName)) {
             return `${fieldAccess}.0.into_iter().map(carbon_core::graphql::primitives::U8).collect()`;
+        }
+        if (isOptionalBoolNewtype(typeName)) {
+            return `${fieldAccess}.0.0`; // unwrap Json<OptionBool>, then unwrap OptionBool(bool)
+        }
+        const optionalNumberFormat = optionalNumberNewtypeFormat(typeName);
+        if (optionalNumberFormat) {
+            return buildConversionFromOriginal(numberTypeNode(optionalNumberFormat), `${fieldAccess}.0.0`);
         }
         if (isBooleanTypeAlias(typeName)) {
             return handleBooleanTypeConversion(fieldAccess, true, false);
+        }
+        // Clock aliases are Json<u64/i64>; GraphQL primitives lack From<u64/i64>.
+        if (typeName === 'epoch' || typeName === 'slot') {
+            return `carbon_core::graphql::primitives::U64(${fieldAccess}.0)`;
+        }
+        if (typeName === 'unixtimestamp' || typeName === 'unixtimestampms') {
+            return `carbon_core::graphql::primitives::I64(${fieldAccess}.0)`;
         }
         return `${fieldAccess}.0.into()`;
     }
 
     if (isNode(typeNode, 'tupleTypeNode')) {
-        if (typeNode.items.length === 1) {
+        if ((typeNode.items ?? []).length === 1) {
             return `${fieldAccess}.into()`;
         }
-        return fieldAccess;
+        // Convert tuple to JSON for GraphQL
+        return `carbon_core::graphql::primitives::Json(serde_json::to_value(${fieldAccess}).unwrap_or(serde_json::Value::Null))`;
     }
     if (isNode(typeNode, 'mapTypeNode') || isNode(typeNode, 'setTypeNode')) {
         return fieldAccess;
     }
 
     return fieldAccess;
+}
+
+/** Confidential-transfer byte newtypes, exposed as Vec<U8>. */
+function isEncryptedBytesType(typeName: string): boolean {
+    return ['decrypt', 'encrypt', 'cipher', 'elgamal'].some(part => typeName.includes(part));
 }

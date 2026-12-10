@@ -1,12 +1,11 @@
 import { mkdirSync, writeFileSync, existsSync } from 'fs';
-import { dirname, join } from 'path';
-import { fileURLToPath } from 'url';
+import { join } from 'path';
 import nunjucks from 'nunjucks';
 import { exitWithError } from './utils';
 import { kebabCase } from '@codama/nodes';
 import * as Datasources from '../datasources';
-import type { DecoderMeta } from '../datasources';
-import { generateIndexerCargoToml } from './cargoTomlGenerator';
+import type { DecoderMeta, DatasourceArtifact } from '../datasources';
+import { decoderPackageName, generateIndexerCargoToml } from './cargoTomlGenerator';
 
 export type ScaffoldOptions = {
     name: string;
@@ -20,6 +19,7 @@ export type ScaffoldOptions = {
     withBase58?: boolean;
     force?: boolean;
     postgresMode?: 'generic' | 'typed';
+    versionName?: string;
 };
 
 function ensureDir(path: string) {
@@ -32,29 +32,33 @@ function buildProjectImports(ctx: any): string {
     const lines: string[] = [];
 
     // Common
-    lines.push('use std::{env, sync::Arc};');
+    lines.push(ctx.withPostgres ? 'use std::{env, sync::Arc};' : 'use std::sync::Arc;');
 
     // Feature-dependent
     if (!ctx.withPostgres) {
-        lines.push('use async_trait::async_trait;');
-        lines.push('use carbon_core::deserialize::ArrangeAccounts;');
-        lines.push('use carbon_core::instruction::{DecodedInstruction, InstructionMetadata, NestedInstructions};');
-        lines.push('use carbon_core::metrics::MetricsCollection;');
+        if (ctx.withAccountPipe) {
+            lines.push('use carbon_core::account::AccountProcessorInputType;');
+        }
+        if (ctx.withInstructionPipe) {
+            lines.push('use carbon_core::instruction::InstructionProcessorInputType;');
+        }
         lines.push('use carbon_core::processor::Processor;');
     }
 
     lines.push('use carbon_core::error::CarbonResult;');
 
     if (ctx.withPostgres) {
+        const [accountProcessor, instructionProcessor] = ctx.useGenericPostgres
+            ? ['PostgresJsonAccountProcessor', 'PostgresJsonInstructionProcessor']
+            : ['PostgresAccountProcessor', 'PostgresInstructionProcessor'];
+        if (ctx.withAccountPipe) {
+            lines.push(`use carbon_core::postgres::processors::${accountProcessor};`);
+        }
+        if (ctx.withInstructionPipe) {
+            lines.push(`use carbon_core::postgres::processors::${instructionProcessor};`);
+        }
         if (ctx.useGenericPostgres) {
-            lines.push(
-                'use carbon_core::postgres::processors::{PostgresJsonAccountProcessor, PostgresJsonInstructionProcessor};',
-            );
             lines.push('use carbon_core::postgres::rows::{GenericAccountsMigration, GenericInstructionMigration};');
-        } else {
-            lines.push(
-                'use carbon_core::postgres::processors::{PostgresAccountProcessor, PostgresInstructionProcessor};',
-            );
         }
         lines.push('use sqlx_migrator::{Info, Migrate, Plan};');
     }
@@ -65,24 +69,24 @@ function buildProjectImports(ctx: any): string {
     // Decoders
     for (const d of ctx.decoders as Array<{ name: string; module_name: string }>) {
         const crate = `carbon_${d.module_name}_decoder`;
-        if (ctx.withPostgres) {
-            if (!ctx.useGenericPostgres) {
-                lines.push(
-                    `use ${crate}::accounts::postgres::{${d.name}AccountWithMetadata, ${d.name}AccountsMigration};`,
-                );
-                lines.push(`use ${crate}::accounts::${d.name}Account;`);
-                lines.push(
-                    `use ${crate}::instructions::postgres::{${d.name}InstructionWithMetadata, ${d.name}InstructionsMigration};`,
-                );
-                lines.push(`use ${crate}::instructions::${d.name}Instruction;`);
-            } else {
-                lines.push(`use ${crate}::accounts::${d.name}Account;`);
-                lines.push(`use ${crate}::instructions::${d.name}Instruction;`);
+        const typedPostgres = ctx.withPostgres && !ctx.useGenericPostgres;
+        if (typedPostgres) {
+            lines.push(`use ${crate}::accounts::postgres::${d.name}AccountsMigration;`);
+            lines.push(`use ${crate}::instructions::postgres::${d.name}InstructionsMigration;`);
+        }
+        if (ctx.withAccountPipe) {
+            if (typedPostgres) {
+                lines.push(`use ${crate}::accounts::postgres::${d.name}AccountWithMetadata;`);
             }
-        } else {
+            lines.push(`use ${crate}::accounts::${d.name}Account;`);
+        }
+        if (ctx.withInstructionPipe) {
+            if (typedPostgres) {
+                lines.push(`use ${crate}::instructions::postgres::${d.name}InstructionWithMetadata;`);
+            }
             lines.push(`use ${crate}::instructions::${d.name}Instruction;`);
         }
-        if (ctx.withGraphQL) {
+        if (ctx.withGraphql) {
             lines.push(`use ${crate}::graphql::{QueryRoot, context::GraphQLContext};`);
         }
         lines.push(`use ${crate}::${d.name}Decoder;`);
@@ -100,7 +104,7 @@ function buildProjectImports(ctx: any): string {
 
     // Datasource-specific imports are provided exclusively by the datasource builders
 
-    if (ctx.withGraphQL) {
+    if (ctx.withGraphql) {
         lines.push('use std::net::SocketAddr;');
     }
 
@@ -112,36 +116,26 @@ function buildProjectImports(ctx: any): string {
     return lines.join('\n');
 }
 
-function getEnvContent(dataSource: string, withPostgres: boolean): string {
-    const dataSourceLower = dataSource.toLowerCase().replace(/-/g, '_');
+function getEnvContent(artifact: DatasourceArtifact | undefined, withPostgres: boolean): string {
+    const lines: string[] = [];
 
-    let envContent = '';
-
-    // Add database URL if postgres is enabled
     if (withPostgres) {
-        envContent = 'DATABASE_URL=postgres://user:password@localhost/dbname\n';
+        lines.push('DATABASE_URL=postgres://user:password@localhost/dbname');
     }
 
-    // Add datasource-specific env vars
-    switch (dataSourceLower) {
-        case 'helius_laserstream':
-            envContent += 'GEYSER_URL=your-grpc-url-here\nX_TOKEN=your-x-token-here';
-            break;
-        case 'rpc_block_subscribe':
-            envContent += 'RPC_WS_URL=your-rpc-ws-url-here';
-            break;
-        case 'rpc_transaction_crawler':
-            envContent += 'RPC_URL=your-rpc-url-here';
-            break;
-        case 'yellowstone_grpc':
-            envContent += 'GEYSER_URL=your-rpc-url-here\nX_TOKEN=your-x-token-here';
-            break;
+    for (const key of artifact?.env?.required ?? []) {
+        lines.push(`${key}=your-${key.toLowerCase().replace(/_/g, '-')}-here`);
     }
 
-    return envContent;
+    // Every line ends with a newline, so a line appended later (`echo RUST_LOG=info >> .env`) stays separate.
+    return lines.map(line => `${line}\n`).join('');
 }
 
 export function renderScaffold(opts: ScaffoldOptions) {
+    if (opts.withGraphql && !opts.withPostgres) {
+        exitWithError('GraphQL scaffolding requires Postgres. Enable --with-postgres or disable --with-graphql.');
+    }
+
     const base = join(opts.outDir, opts.name);
 
     if (existsSync(base) && !opts.force) {
@@ -155,8 +149,7 @@ export function renderScaffold(opts: ScaffoldOptions) {
     ensureDir(indexerDir);
     ensureDir(join(indexerDir, 'src'));
 
-    const thisDir = dirname(fileURLToPath(import.meta.url));
-    const templatesDir = join(thisDir, '..', 'templates');
+    const templatesDir = join(__dirname, '..', 'templates');
 
     if (!existsSync(join(templatesDir, 'project.njk'))) {
         exitWithError('Template file not found. Please ensure cli/templates/project.njk exists.');
@@ -187,35 +180,24 @@ export function renderScaffold(opts: ScaffoldOptions) {
             module_name: opts.metrics,
         },
         withPostgres: opts.withPostgres,
-        withGraphQL: opts.withGraphql,
+        withGraphql: opts.withGraphql,
         useGenericPostgres: opts.postgresMode === 'generic',
     };
 
     // Build datasource artifacts from TS module
     const dsModuleName = mainContext.data_source.module_name as string;
     const builder = Datasources.getDatasourceBuilder(dsModuleName);
-    if (builder) {
-        const decodersMeta = mainContext.decoders as DecoderMeta[];
-        const artifact = builder(decodersMeta);
-        // Compose import lines
-        const datasource_imports = artifact.imports.map((i: string) => `use ${i};`).join('\n');
-        mainContext.datasource_imports = datasource_imports;
-        mainContext.datasource_init = artifact.init;
-    } else {
-        // Provide a clearer error message if no builder is found
-        const available = Object.keys(
-            (Datasources as unknown as { getDatasourceBuilder: any }).getDatasourceBuilder
-                ? {
-                      helius_laserstream: true,
-                      rpc_block_subscribe: true,
-                      yellowstone_grpc: true,
-                      rpc_transaction_crawler: true,
-                      rpc_program_subscribe: true,
-                  }
-                : {},
+    if (!builder) {
+        exitWithError(
+            `No datasource builder found for '${dsModuleName}'. This is an internal error — please report it.`,
         );
-        exitWithError(`No datasource builder found for '${dsModuleName}'. Available: ${available.join(', ')}`);
     }
+    const decodersMeta = mainContext.decoders as DecoderMeta[];
+    const artifact = builder(decodersMeta);
+    mainContext.datasource_imports = artifact.imports.map((i: string) => `use ${i};`).join('\n');
+    mainContext.datasource_init = artifact.init;
+    mainContext.withAccountPipe = artifact.updates.includes('accounts');
+    mainContext.withInstructionPipe = artifact.updates.includes('transactions');
 
     // Generate workspace Cargo.toml
     const workspaceToml = env.render('workspace.njk', {});
@@ -242,7 +224,7 @@ target/
     writeFileSync(join(base, '.gitignore'), gitignore);
 
     // Generate .env at workspace root
-    const envContent = getEnvContent(opts.dataSource, opts.withPostgres);
+    const envContent = getEnvContent(artifact, opts.withPostgres);
     if (envContent) {
         writeFileSync(join(base, '.env'), envContent);
     }
@@ -269,7 +251,7 @@ cargo run -p ${opts.name}-indexer
 - Metrics: ${opts.metrics}
 - Postgres: ${opts.withPostgres}
 - GraphQL: ${opts.withGraphql}
-- Decoder: carbon-${opts.decoder}-decoder (generated)
+- Decoder: ${decoderPackageName(opts.decoder, opts.versionName)} (generated)
 `;
 
     writeFileSync(join(base, 'README.md'), readme);

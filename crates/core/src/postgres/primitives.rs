@@ -55,7 +55,7 @@ impl Encode<'_, Postgres> for Pubkey {
         &self,
         buf: &mut PgArgumentBuffer,
     ) -> Result<sqlx::encode::IsNull, Box<dyn std::error::Error + Send + Sync + 'static>> {
-        self.0.to_bytes().encode_by_ref(buf)
+        <[u8; 32] as Encode<'_, Postgres>>::encode_by_ref(&self.0.to_bytes(), buf)
     }
 }
 

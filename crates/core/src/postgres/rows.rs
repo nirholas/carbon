@@ -377,7 +377,11 @@ impl sqlx_migrator::Operation<sqlx::Postgres> for AbsolutePathKeyMigrationOperat
             drop_primary_key(table),
             format!("ALTER TABLE {table} ADD PRIMARY KEY (__signature, __absolute_path)"),
         ] {
-            sqlx::query(&statement).execute(&mut *connection).await?;
+            // `table` is a `&'static str` supplied by a decoder's migration list,
+            // never by runtime input, so the interpolated statement is audited.
+            sqlx::query(sqlx::AssertSqlSafe(statement))
+                .execute(&mut *connection)
+                .await?;
         }
         Ok(())
     }
@@ -404,7 +408,11 @@ impl sqlx_migrator::Operation<sqlx::Postgres> for AbsolutePathKeyMigrationOperat
             ),
             format!("ALTER TABLE {table} DROP COLUMN __absolute_path"),
         ] {
-            sqlx::query(&statement).execute(&mut *connection).await?;
+            // `table` is a `&'static str` supplied by a decoder's migration list,
+            // never by runtime input, so the interpolated statement is audited.
+            sqlx::query(sqlx::AssertSqlSafe(statement))
+                .execute(&mut *connection)
+                .await?;
         }
         Ok(())
     }

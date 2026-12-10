@@ -204,16 +204,17 @@ serde-big-array = "0.5.1"
 serde_cbor = "0.11.2"
 serde_json = "1.0.145"
 sha2 = "0.10.9"
-sqlx = { version = "0.8.6", features = [
+sqlx = { version = "0.9.1", features = [
     "macros",
-    "runtime-tokio-rustls",
+    "runtime-tokio",
+    "tls-rustls-ring-webpki",
     "postgres",
     "uuid",
     "chrono",
     "rust_decimal",
     "bigdecimal",
 ] }
-sqlx_migrator = { version = "0.17.0", features = ["postgres"] }
+sqlx_migrator = { version = "0.19.0", features = ["postgres"] }
 syn = { version = "1.0", features = ["full"] }
 tempfile = "3.27.0"
 thiserror = { version = "2.0.17", default-features = false }
